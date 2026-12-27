@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/intervals/merge.py",
+      "search_block": "        if start < last_end:",
+      "replace_block": "        if start <= last_end:",
+      "rationale": "Include adjacent intervals where start equals last_end."
+    }
+  ],
+  "fix_summary": "Change strict overlap check to <= so touching closed intervals merge.",
+  "risk_notes": "Preserves validation for inverted intervals and empty input.",
+  "attempt_number": 1
+}

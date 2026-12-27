@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/ratelimit/headers.py",
+      "search_block": "    return min(seconds, max_delay_s)",
+      "replace_block": "    return max(0, min(seconds, max_delay_s))",
+      "rationale": "Clamp parsed Retry-After seconds to a lower bound of 0."
+    }
+  ],
+  "fix_summary": "Clamp parsed Retry-After values into the inclusive range [0, max_delay_s].",
+  "risk_notes": "Negative values now return 0 as documented; invalid strings still raise ValueError.",
+  "attempt_number": 1
+}
