@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/cachelib/ttl_lru.py",
+      "search_block": "        now = self._clock()\n        if len(self._entries) >= self._maxsize:\n            self._entries.popitem(last=False)",
+      "replace_block": "        now = self._clock()\n        self._purge_expired(now)\n        if key not in self._entries and len(self._entries) >= self._maxsize:\n            self._entries.popitem(last=False)",
+      "rationale": "Purge expired entries first and skip eviction when updating an existing key."
+    }
+  ],
+  "fix_summary": "Call _purge_expired before capacity check and avoid evicting when updating existing keys.",
+  "risk_notes": "Preserves LRU ordering, per-key TTL validation, and exact expiration boundary.",
+  "attempt_number": 1
+}

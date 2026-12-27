@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/appcfg/merge.py",
+      "search_block": "    for key, value in override.items():\n        if not value:\n            continue\n        if isinstance(value, dict) and isinstance(merged.get(key), dict):",
+      "replace_block": "    for key, value in override.items():\n        if isinstance(value, dict) and isinstance(merged.get(key), dict):",
+      "rationale": "Stop skipping explicit falsy override values during deep_merge."
+    }
+  ],
+  "fix_summary": "Remove truthiness guard in deep_merge so False, 0, empty strings, lists, and None override.",
+  "risk_notes": "Deep copying remains intact so caller dicts are never mutated.",
+  "attempt_number": 1
+}

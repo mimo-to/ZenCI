@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/archive/extract.py",
+      "search_block": "    if not str(candidate).startswith(str(root_resolved)):",
+      "replace_block": "    if not candidate.is_relative_to(root_resolved):",
+      "rationale": "Use Path.is_relative_to to enforce directory-boundary containment instead of prefix matching."
+    }
+  ],
+  "fix_summary": "Replace string prefix check with Path.is_relative_to to block sibling-directory escapes.",
+  "risk_notes": "Preserves valid nested paths and existing validation for absolute, empty, and backslash paths.",
+  "attempt_number": 1
+}

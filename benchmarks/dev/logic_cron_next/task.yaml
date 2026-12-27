@@ -1,0 +1,13 @@
+task_id: logic_cron_next
+split: dev
+category: logic
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_cron.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/cronexpr/cron.py
+forbidden_patterns: []
+description: Apply standard Vixie cron OR semantics when both day-of-month and day-of-week are restricted in cronexpr.cron.next_run_after.

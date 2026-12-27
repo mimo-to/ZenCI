@@ -1,0 +1,21 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_________________ test_frequent_polling_does_not_starve_refill _________________
+
+    def test_frequent_polling_does_not_starve_refill() -> None:
+        clock = FakeClock()
+        bucket = TokenBucket(capacity=1, refill_rate=1.0, clock=clock)
+        assert bucket.try_acquire(1) is True
+        for _ in range(4):
+            clock.now += 0.2
+            assert bucket.try_acquire(1) is False
+        clock.now += 0.2
+>       assert bucket.try_acquire(1) is True
+E       assert False is True
+E        +  where False = try_acquire(1)
+E        +    where try_acquire = <quota.bucket.TokenBucket object at 0x7f0ddee8aad0>.try_acquire
+
+tests/public/test_bucket.py:28: AssertionError
+=========================== short test summary info ============================
+FAILED tests/public/test_bucket.py::test_frequent_polling_does_not_starve_refill
+1 failed, 1 passed in 0.01s

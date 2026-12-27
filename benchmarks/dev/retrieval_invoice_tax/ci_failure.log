@@ -1,0 +1,22 @@
+F.                                                                       [100%]
+=================================== FAILURES ===================================
+_____________ test_fixed_coupon_applies_once_across_multiple_lines _____________
+
+    def test_fixed_coupon_applies_once_across_multiple_lines() -> None:
+        items = [
+            LineItem(sku="A", unit_price=Decimal("20.00"), quantity=1),
+            LineItem(sku="B", unit_price=Decimal("20.00"), quantity=1),
+            LineItem(sku="C", unit_price=Decimal("20.00"), quantity=1),
+        ]
+        coupon = Coupon(code="SAVE10", kind="fixed", value=Decimal("10.00"))
+        summary = calculate_invoice_total(items, coupon=coupon, tax_rate=Decimal("0.10"))
+        assert summary.subtotal == Decimal("60.00")
+>       assert summary.discount == Decimal("10.00")
+E       AssertionError: assert Decimal('30.00') == Decimal('10.00')
+E        +  where Decimal('30.00') = InvoiceSummary(subtotal=Decimal('60.00'), discount=Decimal('30.00'), tax=Decimal('3.00'), total=Decimal('33.00')).discount
+E        +  and   Decimal('10.00') = Decimal('10.00')
+
+tests/public/test_service.py:16: AssertionError
+=========================== short test summary info ============================
+FAILED tests/public/test_service.py::test_fixed_coupon_applies_once_across_multiple_lines
+1 failed, 1 passed in 0.02s

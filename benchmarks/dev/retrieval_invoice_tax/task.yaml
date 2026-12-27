@@ -1,0 +1,13 @@
+task_id: retrieval_invoice_tax
+split: dev
+category: retrieval
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_service.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/billing/discounts.py
+forbidden_patterns: []
+description: Allocate fixed-amount coupons once across eligible invoice lines instead of subtracting the full coupon from every line in billing.discounts.

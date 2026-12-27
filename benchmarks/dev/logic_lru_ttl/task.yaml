@@ -1,0 +1,13 @@
+task_id: logic_lru_ttl
+split: dev
+category: logic
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_ttl_lru.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/cachelib/ttl_lru.py
+forbidden_patterns: []
+description: Purge expired entries before LRU eviction and refresh recency properly on updates in cachelib.ttl_lru.TTLCache.

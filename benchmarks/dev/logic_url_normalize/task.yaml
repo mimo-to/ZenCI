@@ -1,0 +1,13 @@
+task_id: logic_url_normalize
+split: dev
+category: logic
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_normalize.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/weblink/normalize.py
+forbidden_patterns: []
+description: Implement RFC 3986 section 5.2.4 dot-segment removal preserving trailing slashes, root bounds, and internal empty segments in weblink.normalize.remove_dot_segments.

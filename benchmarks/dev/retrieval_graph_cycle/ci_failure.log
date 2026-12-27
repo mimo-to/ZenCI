@@ -1,0 +1,67 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+______________________________ test_linear_chain _______________________________
+
+    def test_linear_chain() -> None:
+        tasks = [
+            TaskNode("build", ("lint",)),
+            TaskNode("lint"),
+            TaskNode("test", ("build",)),
+        ]
+>       assert execution_order(tasks) == ["lint", "build", "test"]
+               ^^^^^^^^^^^^^^^^^^^^^^
+
+tests/public/test_scheduler.py:11: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+src/taskdag/scheduler.py:11: in execution_order
+    ensure_acyclic(adjacency)
+src/taskdag/validation.py:17: in ensure_acyclic
+    dfs(node)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+node = 'lint'
+
+    def dfs(node: str) -> None:
+        visited.add(node)
+        for neighbor in adjacency.get(node, ()):
+            if neighbor in visited:
+>               raise CycleError(f"cycle detected involving {neighbor!r}")
+E               taskdag.models.CycleError: cycle detected involving 'build'
+
+src/taskdag/validation.py:12: CycleError
+_________________________ test_diamond_dag_is_acyclic __________________________
+
+    def test_diamond_dag_is_acyclic() -> None:
+        tasks = [
+            TaskNode("a"),
+            TaskNode("b", ("a",)),
+            TaskNode("c", ("a",)),
+            TaskNode("d", ("b", "c")),
+        ]
+>       assert execution_order(tasks) == ["a", "b", "c", "d"]
+               ^^^^^^^^^^^^^^^^^^^^^^
+
+tests/public/test_scheduler.py:21: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+src/taskdag/scheduler.py:11: in execution_order
+    ensure_acyclic(adjacency)
+src/taskdag/validation.py:17: in ensure_acyclic
+    dfs(node)
+src/taskdag/validation.py:13: in dfs
+    dfs(neighbor)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+node = 'c'
+
+    def dfs(node: str) -> None:
+        visited.add(node)
+        for neighbor in adjacency.get(node, ()):
+            if neighbor in visited:
+>               raise CycleError(f"cycle detected involving {neighbor!r}")
+E               taskdag.models.CycleError: cycle detected involving 'd'
+
+src/taskdag/validation.py:12: CycleError
+=========================== short test summary info ============================
+FAILED tests/public/test_scheduler.py::test_linear_chain - taskdag.models.Cyc...
+FAILED tests/public/test_scheduler.py::test_diamond_dag_is_acyclic - taskdag....
+2 failed in 0.02s

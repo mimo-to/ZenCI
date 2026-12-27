@@ -1,0 +1,13 @@
+task_id: logic_semver_sort
+split: dev
+category: logic
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_semver.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/pkgver/semver.py
+forbidden_patterns: []
+description: Compare SemVer 2.0.0 prerelease identifiers numerically when all-digits and order numeric identifiers before alphanumeric ones in pkgver.semver.

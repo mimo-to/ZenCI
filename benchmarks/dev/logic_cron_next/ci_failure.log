@@ -1,0 +1,16 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+___________________ test_both_dom_and_dow_restricted_uses_or ___________________
+
+    def test_both_dom_and_dow_restricted_uses_or() -> None:
+        # 2025-06-06 is Friday (dow=5); 2025-06-13 is Friday the 13th.
+        after = datetime(2025, 6, 1, 0, 0)
+>       assert next_run_after("0 9 13 * 5", after) == datetime(2025, 6, 6, 9, 0)
+E       AssertionError: assert datetime.datetime(2025, 6, 13, 9, 0) == datetime.datetime(2025, 6, 6, 9, 0)
+E        +  where datetime.datetime(2025, 6, 13, 9, 0) = next_run_after('0 9 13 * 5', datetime.datetime(2025, 6, 1, 0, 0))
+E        +  and   datetime.datetime(2025, 6, 6, 9, 0) = datetime(2025, 6, 6, 9, 0)
+
+tests/public/test_cron.py:14: AssertionError
+=========================== short test summary info ============================
+FAILED tests/public/test_cron.py::test_both_dom_and_dow_restricted_uses_or
+1 failed, 1 passed in 0.01s

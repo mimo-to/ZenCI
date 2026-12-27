@@ -1,0 +1,13 @@
+task_id: logic_token_bucket
+split: dev
+category: logic
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_bucket.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/quota/bucket.py
+forbidden_patterns: []
+description: Preserve fractional token refill across polls and handle backwards clock skew safely in quota.bucket.TokenBucket.

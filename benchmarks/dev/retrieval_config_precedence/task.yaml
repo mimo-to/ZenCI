@@ -1,0 +1,13 @@
+task_id: retrieval_config_precedence
+split: dev
+category: retrieval
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_loader.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/appcfg/merge.py
+forbidden_patterns: []
+description: Preserve explicit falsy overrides (False, 0, empty string, empty list) and avoid mutating input dicts during layered config merging in appcfg.merge.

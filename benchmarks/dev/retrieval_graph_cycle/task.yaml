@@ -1,0 +1,13 @@
+task_id: retrieval_graph_cycle
+split: dev
+category: retrieval
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_scheduler.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/taskdag/validation.py
+forbidden_patterns: []
+description: Use 3-color DFS (visiting vs visited sets) in taskdag.validation.ensure_acyclic so diamond DAGs do not trigger false CycleError.

@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/billing/discounts.py",
+      "search_block": "    if coupon.kind == \"fixed\":\n        discounts = list(zeros)\n        for idx in eligible_indices:\n            cap = min(subtotals[idx], round_cents(coupon.value))\n            discounts[idx] = cap\n        return discounts",
+      "replace_block": "    if coupon.kind == \"fixed\":\n        target_cents = min(eligible_total_cents, to_cents(coupon.value))\n        if target_cents == 0:\n            return zeros\n        discounts = list(zeros)\n        allocated_cents = 0\n        for pos, idx in enumerate(eligible_indices):\n            if pos == len(eligible_indices) - 1:\n                share_cents = target_cents - allocated_cents\n            else:\n                line_cents = to_cents(subtotals[idx])\n                share_cents = (target_cents * line_cents) // eligible_total_cents\n                allocated_cents += share_cents\n            discounts[idx] = from_cents(share_cents)\n        return discounts",
+      "rationale": "Allocate fixed coupon once proportionally across eligible lines without penny drift."
+    }
+  ],
+  "fix_summary": "Cap and allocate fixed coupons once across eligible lines using integer cents.",
+  "risk_notes": "Remainder cents go to the final eligible line so total discount matches exactly.",
+  "attempt_number": 1
+}

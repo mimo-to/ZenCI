@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/weblink/normalize.py",
+      "search_block": "    if not path:\n        return \"\"\n    leading_slash = path.startswith(\"/\")\n    output: list[str] = []\n    for segment in path.split(\"/\"):\n        if segment == \".\":\n            continue\n        if segment == \"..\":\n            if output and output[-1] != \"\":\n                output.pop()\n            continue\n        output.append(segment)\n    result = \"/\".join(output)\n    if leading_slash and not result.startswith(\"/\"):\n        return \"/\" + result\n    return result",
+      "replace_block": "    input_buf = path\n    output: list[str] = []\n    while input_buf:\n        if input_buf.startswith(\"../\"):\n            input_buf = input_buf[3:]\n        elif input_buf.startswith(\"./\"):\n            input_buf = input_buf[2:]\n        elif input_buf.startswith(\"/./\"):\n            input_buf = \"/\" + input_buf[3:]\n        elif input_buf == \"/.\":\n            input_buf = \"/\"\n        elif input_buf.startswith(\"/../\"):\n            input_buf = \"/\" + input_buf[4:]\n            if output:\n                output.pop()\n        elif input_buf == \"/..\":\n            input_buf = \"/\"\n            if output:\n                output.pop()\n        elif input_buf in (\".\", \"..\"):\n            input_buf = \"\"\n        else:\n            slash_idx = input_buf.find(\"/\", 1 if input_buf.startswith(\"/\") else 0)\n            if slash_idx == -1:\n                output.append(input_buf)\n                input_buf = \"\"\n            else:\n                output.append(input_buf[:slash_idx])\n                input_buf = input_buf[slash_idx:]\n    return \"\".join(output)",
+      "rationale": "Implement the RFC 3986 section 5.2.4 state machine directly."
+    }
+  ],
+  "fix_summary": "Replace naive split('/') logic with the RFC 3986 section 5.2.4 remove_dot_segments algorithm.",
+  "risk_notes": "Preserves trailing slashes, root boundaries, relative prefixes, and internal empty segments.",
+  "attempt_number": 1
+}

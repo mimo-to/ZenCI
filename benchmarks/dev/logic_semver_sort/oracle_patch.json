@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/pkgver/semver.py",
+      "search_block": "def _prerelease_key(prerelease: tuple[str, ...]) -> tuple[object, ...]:\n    if not prerelease:\n        return (1, ())\n    return (0, tuple(ident for ident in prerelease))",
+      "replace_block": "def _prerelease_key(prerelease: tuple[str, ...]) -> tuple[object, ...]:\n    if not prerelease:\n        return (1, ())\n    parts = tuple((0, int(ident)) if ident.isdigit() else (1, ident) for ident in prerelease)\n    return (0, parts)",
+      "rationale": "Tag numeric prerelease identifiers with 0 and integer value per SemVer 2.0.0."
+    }
+  ],
+  "fix_summary": "Compare all-digit prerelease identifiers as integers before alphanumeric identifiers.",
+  "risk_notes": "Preserves build metadata ignoring and strict leading-zero rejection.",
+  "attempt_number": 1
+}

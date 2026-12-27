@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/taskdag/validation.py",
+      "search_block": "    visited: set[str] = set()\n\n    def dfs(node: str) -> None:\n        visited.add(node)\n        for neighbor in adjacency.get(node, ()):\n            if neighbor in visited:\n                raise CycleError(f\"cycle detected involving {neighbor!r}\")\n            dfs(neighbor)\n\n    for node in adjacency:\n        if node not in visited:\n            dfs(node)",
+      "replace_block": "    visiting: set[str] = set()\n    visited: set[str] = set()\n\n    def dfs(node: str) -> None:\n        visiting.add(node)\n        for neighbor in adjacency.get(node, ()):\n            if neighbor in visiting:\n                raise CycleError(f\"cycle detected involving {neighbor!r}\")\n            if neighbor not in visited:\n                dfs(neighbor)\n        visiting.remove(node)\n        visited.add(node)\n\n    for node in adjacency:\n        if node not in visited:\n            dfs(node)",
+      "rationale": "Distinguish active recursion stack (visiting) from completed nodes (visited)."
+    }
+  ],
+  "fix_summary": "Switch ensure_acyclic to 3-color DFS so shared DAG descendants are not flagged as cycles.",
+  "risk_notes": "Self-loops, multi-node cycles, and disconnected cycles still raise CycleError.",
+  "attempt_number": 1
+}

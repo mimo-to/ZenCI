@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/cronexpr/cron.py",
+      "search_block": "    return dom_ok and dow_ok",
+      "replace_block": "    return dom_ok or dow_ok",
+      "rationale": "Use Vixie cron OR semantics when both day-of-month and day-of-week are restricted."
+    }
+  ],
+  "fix_summary": "Change AND to OR in _day_matches when both DOM and DOW fields are non-wildcards.",
+  "risk_notes": "Single-field DOM-only, DOW-only, and wildcard cases are unaffected.",
+  "attempt_number": 1
+}

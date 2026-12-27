@@ -1,0 +1,16 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_______________ test_preserves_trailing_slash_on_parent_segment ________________
+
+    def test_preserves_trailing_slash_on_parent_segment() -> None:
+>       assert remove_dot_segments("/a/b/..") == "/a/"
+E       AssertionError: assert '/a' == '/a/'
+E         
+E         - /a/
+E         ?   -
+E         + /a
+
+tests/public/test_normalize.py:9: AssertionError
+=========================== short test summary info ============================
+FAILED tests/public/test_normalize.py::test_preserves_trailing_slash_on_parent_segment
+1 failed, 1 passed in 0.01s
