@@ -1,0 +1,12 @@
+.venv/
+.env*
+.git/
+.agents/
+.opencode/
+.planning/
+AGENTS.md
+*.docx
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+benchmarks/

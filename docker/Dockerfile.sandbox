@@ -1,0 +1,28 @@
+FROM python:3.13-slim AS builder
+
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade --only-binary=:all: \
+        pytest==9.2.0 \
+        iniconfig==2.3.1 \
+        packaging==26.4 \
+        pluggy==1.7.0 \
+        pygments==2.21.1 \
+    && /opt/venv/bin/pip uninstall -y pip
+
+FROM python:3.13-slim
+
+ENV PATH="/opt/venv/bin:${PATH}" \
+    HOME=/tmp \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/workspace/src
+
+COPY --from=builder /opt/venv /opt/venv
+
+RUN groupadd --gid 10001 sandbox \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin sandbox \
+    && mkdir -p /workspace \
+    && chown 10001:10001 /workspace
+
+WORKDIR /workspace
+USER 10001:10001

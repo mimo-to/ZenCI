@@ -1,0 +1,24 @@
+services:
+  postgres:
+    image: pgvector/pgvector:1.0.0-pg17
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-zenci}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-zenci}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./docker/init/01-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
+      - zenci_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER:-zenci}\" -d \"$${POSTGRES_DB:-zenci}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  zenci_pgdata:
