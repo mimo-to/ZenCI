@@ -1,0 +1,23 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Python & tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Local outputs & agent workspace
+artifacts/
+.agents/workspace/
+.opencode/
+.planning/
+
+# Local reference documents
+*.docx
