@@ -15,6 +15,9 @@ dependencies = [
     "pyyaml>=6.0.5",
 ]
 
+[project.scripts]
+zenci = "zenci.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest==9.2.0",
