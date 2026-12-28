@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from zenci.patcher import PatchError, apply_patch
+from zenci.patcher import PatchError, apply_patch, validate_repo_path
 from zenci.schemas import PatchProposal, SearchReplaceEdit
 
 _GIT_ENV = {
@@ -652,3 +652,30 @@ def test_git_env_strips_inherited_repo_override_vars(
 
     assert "-x = 1\n+x = 2\n" in diff
     assert (other / "src/app.py").read_text(encoding="utf-8") == "x = 99\n"
+
+
+def test_validate_repo_path_reuses_allowlist_denylist_and_symlink_rules(tmp_path: Path) -> None:
+    repo = _init_repo(
+        tmp_path,
+        {
+            "src/app.py": "x = 1\n",
+            "tests/test_app.py": "def test_ok(): pass\n",
+            "src/conftest.py": "",
+        },
+    )
+    (repo / "src/link_to_test.py").symlink_to("../tests/test_app.py")
+
+    resolved = validate_repo_path(repo, "src/app.py", ["src/**/*.py"])
+    assert resolved == (repo / "src/app.py").resolve()
+
+    for bad_path, allow in (
+        ("tests/test_app.py", ["**/*.py"]),
+        ("src/conftest.py", ["src/**/*.py"]),
+        ("src/link_to_test.py", ["src/**/*.py"]),
+        ("src/app.py", []),
+        ("../escape.py", ["**/*.py"]),
+    ):
+        with pytest.raises(PatchError) as exc_info:
+            validate_repo_path(repo, bad_path, allow)
+        assert exc_info.value.code == "SECURITY_VIOLATION"
+        assert exc_info.value.retryable is False

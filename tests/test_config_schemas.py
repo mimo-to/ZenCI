@@ -1,14 +1,22 @@
+import uuid
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from zenci.config import Settings, load_settings
+from zenci.config import Settings, load_settings, parse_extra_headers
 from zenci.schemas import (
+    CodeChunk,
     EvaluationReport,
+    FailureContext,
     PatchProposal,
+    RetrievalAblationReport,
+    RetrievalMethodMetrics,
+    RetrievedSnippet,
     SandboxRunResult,
     SearchReplaceEdit,
+    StackTraceFrame,
+    TaskAblationRow,
     TaskResult,
     TaskSpec,
 )
@@ -66,6 +74,312 @@ def test_load_settings_offline_defaults_and_ignores_compose_env(
     ):
         with pytest.raises(ValidationError):
             Settings(**kwargs)
+
+
+_M2_ENV_KEYS = (
+    "DATABASE_URL",
+    "EMBEDDING_BASE_URL",
+    "EMBEDDING_API_KEY",
+    "EMBEDDING_MODEL",
+    "EMBEDDING_DIM",
+    "EMBEDDING_SEND_DIMENSIONS",
+    "EMBEDDING_EXTRA_HEADERS_JSON",
+    "EMBEDDING_BATCH_SIZE",
+    "EMBEDDING_TIMEOUT_S",
+    "EMBEDDING_MAX_ATTEMPTS",
+    "EMBEDDING_INPUT_USD_PER_1M",
+    "EMBEDDING_ESTIMATED_PAID_INPUT_USD_PER_1M",
+    "RETRIEVAL_MAX_CONTEXT_TOKENS",
+    "RETRIEVAL_RRF_K",
+    "RETRIEVAL_TOP_K",
+)
+
+
+def test_m2_config_defaults_env_coercion_and_blank_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in _M2_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+    settings = load_settings()
+    assert settings.embedding_base_url is None
+    assert settings.embedding_api_key is None
+    assert settings.embedding_model is None
+    assert settings.embedding_dim == 1536
+    assert settings.embedding_send_dimensions is True
+    assert settings.embedding_extra_headers_json is None
+    assert settings.embedding_batch_size == 64
+    assert settings.embedding_timeout_s == 30.0
+    assert settings.embedding_max_attempts == 3
+    assert settings.embedding_input_usd_per_1m == 0.0
+    assert settings.embedding_estimated_paid_input_usd_per_1m == 0.02
+    assert settings.retrieval_max_context_tokens == 12_000
+    assert settings.retrieval_rrf_k == 60
+    assert settings.retrieval_top_k == 8
+
+    monkeypatch.setenv("EMBEDDING_DIM", "1536")
+    monkeypatch.setenv("EMBEDDING_SEND_DIMENSIONS", "false")
+    (tmp_path / ".env").write_text(
+        "DATABASE_URL=   \n"
+        "EMBEDDING_BASE_URL=\n"
+        "EMBEDDING_API_KEY=  \n"
+        "EMBEDDING_MODEL=\n"
+        "EMBEDDING_EXTRA_HEADERS_JSON= \n",
+        encoding="utf-8",
+    )
+    loaded = load_settings()
+    assert loaded.database_url is None
+    assert loaded.embedding_base_url is None
+    assert loaded.embedding_api_key is None
+    assert loaded.embedding_model is None
+    assert loaded.embedding_extra_headers_json is None
+    assert loaded.embedding_dim == 1536
+    assert loaded.embedding_send_dimensions is False
+
+    for bad_dim in (True, False, 1024, 1535, 1537, 0):
+        with pytest.raises(ValidationError):
+            Settings(embedding_dim=bad_dim)
+
+    for bad_kwargs in (
+        {"embedding_batch_size": 0},
+        {"embedding_batch_size": 513},
+        {"embedding_timeout_s": 0},
+        {"embedding_timeout_s": float("nan")},
+        {"embedding_max_attempts": 0},
+        {"embedding_max_attempts": 6},
+        {"embedding_input_usd_per_1m": -0.01},
+        {"embedding_input_usd_per_1m": float("inf")},
+        {"embedding_estimated_paid_input_usd_per_1m": -1.0},
+        {"retrieval_max_context_tokens": 499},
+        {"retrieval_rrf_k": 0},
+        {"retrieval_top_k": 0},
+        {"retrieval_top_k": 21},
+    ):
+        with pytest.raises(ValidationError):
+            Settings(**bad_kwargs)
+
+
+def test_parse_extra_headers_validation_and_secret_scrubbing() -> None:
+    assert parse_extra_headers(None) == {}
+    assert parse_extra_headers("") == {}
+    assert parse_extra_headers("   \n\t ") == {}
+    assert parse_extra_headers('{"X-Tenant": "acme", "HTTP-Referer": "https://example.test"}') == {
+        "X-Tenant": "acme",
+        "HTTP-Referer": "https://example.test",
+    }
+
+    secret = "sk-super-secret-value-123"
+    invalid_inputs = [
+        f"not-json-{secret}",
+        f'["{secret}"]',
+        f'{{"": "{secret}"}}',
+        f'{{"  ": "{secret}"}}',
+        '{"X-Key": 123}',
+        f'{{"X-Bad\\rKey": "{secret}"}}',
+        f'{{"X-Bad\\nKey": "{secret}"}}',
+        f'{{"X-Bad\\u0000Key": "{secret}"}}',
+        f'{{"X-Key": "val\\r{secret}"}}',
+        f'{{"X-Key": "val\\n{secret}"}}',
+        f'{{"X-Key": "val\\u0000{secret}"}}',
+    ]
+    for raw in invalid_inputs:
+        with pytest.raises(ValueError) as exc_info:
+            parse_extra_headers(raw)
+        assert secret not in str(exc_info.value)
+
+
+def test_env_example_loads_cleanly_without_validation_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in _M2_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    (tmp_path / ".env").write_text(env_example.read_text(encoding="utf-8"), encoding="utf-8")
+    loaded = load_settings()
+    assert loaded.database_url is None
+    assert loaded.embedding_base_url is None
+    assert loaded.embedding_api_key is None
+    assert loaded.embedding_model is None
+    assert loaded.embedding_extra_headers_json is None
+    assert loaded.embedding_dim == 1536
+    assert loaded.embedding_send_dimensions is True
+
+
+def test_m2_failure_context_and_stack_trace_frame_contracts() -> None:
+    frame = StackTraceFrame(file_path="src/app.py", line_no=12)
+    ctx = FailureContext(
+        thread_id=str(uuid.uuid4()),
+        repo_full_name="acme/widget",
+        commit_sha="abc123",
+        failing_test_ids=["tests/public/test_app.py::test_x"],
+        stack_trace_frames=[frame],
+        stack_trace_files=["src/app.py"],
+        sanitized_log="é" * 12_800,  # 25,600 UTF-8 bytes
+        commit_diff="é" * 5_120,  # 10,240 UTF-8 bytes
+        allowlisted_paths=["src/**/*.py"],
+    )
+    assert FailureContext.model_validate_json(ctx.model_dump_json()) == ctx
+
+    empty_ctx = FailureContext(
+        thread_id=str(uuid.uuid4()),
+        repo_full_name="acme/widget",
+        commit_sha="deadbeef",
+        sanitized_log="<untrusted_ci_log>\n</untrusted_ci_log>",
+        commit_diff="",
+        allowlisted_paths=["src/**/*.py"],
+    )
+    assert empty_ctx.failing_test_ids == []
+    assert empty_ctx.stack_trace_frames == []
+    assert empty_ctx.stack_trace_files == []
+
+    with pytest.raises(ValidationError):
+        StackTraceFrame(file_path="", line_no=1)
+    with pytest.raises(ValidationError):
+        StackTraceFrame(file_path="src/a.py", line_no=0)
+    with pytest.raises(ValidationError):
+        StackTraceFrame(file_path="src/a.py", line_no=1, extra="x")  # type: ignore[call-arg]
+
+    valid_kwargs = {
+        "thread_id": str(uuid.uuid4()),
+        "repo_full_name": "acme/widget",
+        "commit_sha": "abc123",
+        "sanitized_log": "ok",
+        "commit_diff": "",
+        "allowlisted_paths": ["src/**/*.py"],
+    }
+    for overrides in (
+        {"thread_id": "not-a-uuid"},
+        {"thread_id": str(uuid.uuid1())},
+        {"repo_full_name": "no-slash"},
+        {"repo_full_name": "a/b/c"},
+        {"repo_full_name": "a b/c"},
+        {"commit_sha": ""},
+        {"commit_sha": "a" * 129},
+        {"sanitized_log": "a" * 25_601},
+        {"sanitized_log": "é" * 12_801},
+        {"commit_diff": "a" * 10_241},
+        {"commit_diff": "é" * 5_121},
+        {"allowlisted_paths": []},
+        {"allowlisted_paths": ["   "]},
+        {"extra": "nope"},
+    ):
+        with pytest.raises(ValidationError):
+            FailureContext(**{**valid_kwargs, **overrides})  # type: ignore[arg-type]
+
+
+def test_m2_retrieval_and_ablation_schema_contracts() -> None:
+    for kind in ("function", "async_function", "class", "method", "module_window"):
+        chunk = CodeChunk(
+            file_path="src/mod.py",
+            start_line=1,
+            end_line=5,
+            symbol_name="fn",
+            chunk_kind=kind,  # type: ignore[arg-type]
+            content="def fn(): pass\n",
+            identifier_text="fn",
+        )
+        assert chunk.imports_header == ""
+        assert chunk.enclosing_class is None
+
+    with pytest.raises(ValidationError):
+        CodeChunk(
+            file_path="src/mod.py",
+            start_line=5,
+            end_line=4,
+            symbol_name="fn",
+            chunk_kind="function",
+            content="x",
+            identifier_text="x",
+        )
+    with pytest.raises(ValidationError):
+        CodeChunk(
+            file_path="src/mod.py",
+            start_line=1,
+            end_line=1,
+            symbol_name="fn",
+            chunk_kind="closure",  # type: ignore[arg-type]
+            content="x",
+            identifier_text="x",
+        )
+
+    snippet = RetrievedSnippet(
+        file_path="src/mod.py",
+        start_line=1,
+        end_line=3,
+        symbol_name="fn",
+        content="def fn(): pass\n",
+        score=0.5,
+        source="hybrid_rrf",
+        estimated_tokens=3,
+    )
+    assert snippet.source == "hybrid_rrf"
+    with pytest.raises(ValidationError):
+        RetrievedSnippet(
+            file_path="src/mod.py",
+            start_line=4,
+            end_line=2,
+            symbol_name="fn",
+            content="x",
+            score=0.1,
+            source="dense",
+            estimated_tokens=1,
+        )
+    with pytest.raises(ValidationError):
+        RetrievedSnippet(
+            file_path="src/mod.py",
+            start_line=1,
+            end_line=2,
+            symbol_name="fn",
+            content="x",
+            score=float("nan"),
+            source="dense",
+            estimated_tokens=1,
+        )
+
+    row = TaskAblationRow(
+        task_id="retrieval_graph_cycle",
+        golden_files=["src/taskdag/validation.py"],
+        method="hybrid_rrf",
+        ranked_files=["src/taskdag/validation.py"],
+        hit_at_5=True,
+        recall_at_5=1.0,
+        reciprocal_rank=1.0,
+        hit_at_5_with_anchors=True,
+        recall_at_5_with_anchors=1.0,
+        reciprocal_rank_with_anchors=1.0,
+        latency_ms=12.4,
+    )
+    metrics = RetrievalMethodMetrics(
+        method="hybrid_rrf",
+        recall_at_5=1.0,
+        mrr=1.0,
+        hits_at_5=1,
+        total_tasks=1,
+        p50_latency_ms=12.4,
+        p95_latency_ms=12.4,
+        recall_at_5_with_anchors=1.0,
+        mrr_with_anchors=1.0,
+    )
+    report = RetrievalAblationReport(
+        split="dev",
+        mode="retrieval-ablation",
+        task_count=1,
+        db_pgvector_version="1.0.0",
+        embedding_model="test-embed",
+        methods=[metrics],
+        promoted_method="hybrid_rrf",
+        promotion_rationale="tied on recall and mrr",
+        rows=[row],
+        all_gates_passed=True,
+    )
+    assert RetrievalAblationReport.model_validate_json(report.model_dump_json()) == report
+
+    with pytest.raises(ValidationError):
+        TaskAblationRow(**{**row.model_dump(), "recall_at_5": 1.1})
+    with pytest.raises(ValidationError):
+        RetrievalAblationReport(**{**report.model_dump(), "split": "holdout"})
 
 
 def test_patch_proposal_and_edit_constraints() -> None:

@@ -190,6 +190,10 @@ def _validate_edit_path(ws_root: Path, file_path: str, allowlisted_paths: Sequen
     return resolved
 
 
+def validate_repo_path(workspace: Path, file_path: str, allowlisted_paths: Sequence[str]) -> Path:
+    return _validate_edit_path(workspace.resolve(), file_path, allowlisted_paths)
+
+
 def _normalize_lf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
