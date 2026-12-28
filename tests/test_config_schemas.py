@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -6,13 +7,19 @@ from pydantic import ValidationError
 
 from zenci.config import Settings, load_settings, parse_extra_headers
 from zenci.schemas import (
+    AgentEvaluationReport,
+    AgentTaskResult,
+    CallRecord,
     CodeChunk,
+    DiagnosisResult,
     EvaluationReport,
     FailureContext,
+    HITLApprovalDecision,
     PatchProposal,
     RetrievalAblationReport,
     RetrievalMethodMetrics,
     RetrievedSnippet,
+    RunCostLedger,
     SandboxRunResult,
     SearchReplaceEdit,
     StackTraceFrame,
@@ -781,3 +788,289 @@ def test_task_result_and_evaluation_report_round_trip() -> None:
             all_gates_passed=False,
             tasks=[],
         )
+
+
+_M3_PREFIXES = ("TRIAGE_PRIMARY", "TRIAGE_FALLBACK", "PATCH_PRIMARY", "PATCH_FALLBACK")
+_M3_ENV_KEYS = (
+    *[
+        f"{prefix}_{suffix}"
+        for prefix in _M3_PREFIXES
+        for suffix in (
+            "BASE_URL",
+            "API_KEY",
+            "MODEL",
+            "EXTRA_HEADERS_JSON",
+            "INPUT_USD_PER_1M",
+            "OUTPUT_USD_PER_1M",
+            "ESTIMATED_PAID_INPUT_USD_PER_1M",
+            "ESTIMATED_PAID_OUTPUT_USD_PER_1M",
+        )
+    ],
+    "TRIAGE_TIMEOUT_S",
+    "PATCH_TIMEOUT_S",
+    "TRIAGE_MAX_ATTEMPTS",
+    "PATCH_MAX_ATTEMPTS",
+    "TRIAGE_MAX_OUTPUT_TOKENS",
+    "PATCH_MAX_OUTPUT_TOKENS",
+    "MAX_RUN_COST_USD",
+    "MAX_TOTAL_TOKENS",
+    "DRY_RUN_OUTPUT_DIR",
+)
+
+
+def test_m3_config_defaults_blank_normalization_and_bool_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in (*_M2_ENV_KEYS, *_M3_ENV_KEYS):
+        monkeypatch.delenv(key, raising=False)
+
+    settings = load_settings()
+    for prefix in ("triage_primary", "triage_fallback", "patch_primary", "patch_fallback"):
+        assert getattr(settings, f"{prefix}_base_url") is None
+        assert getattr(settings, f"{prefix}_api_key") is None
+        assert getattr(settings, f"{prefix}_model") is None
+        assert getattr(settings, f"{prefix}_extra_headers_json") is None
+        assert getattr(settings, f"{prefix}_input_usd_per_1m") == 0.0
+        assert getattr(settings, f"{prefix}_output_usd_per_1m") == 0.0
+        assert getattr(settings, f"{prefix}_estimated_paid_input_usd_per_1m") == 0.0
+        assert getattr(settings, f"{prefix}_estimated_paid_output_usd_per_1m") == 0.0
+
+    assert settings.triage_timeout_s == 30.0
+    assert settings.patch_timeout_s == 60.0
+    assert settings.triage_max_attempts == 3
+    assert settings.patch_max_attempts == 3
+    assert settings.triage_max_output_tokens == 2_048
+    assert settings.patch_max_output_tokens == 4_096
+    assert settings.max_run_cost_usd == 0.50
+    assert settings.max_total_tokens == 120_000
+    assert settings.dry_run_output_dir == Path(".zenci/dry-run")
+
+    env_lines = [
+        f"{prefix}_{suffix}=   \n"
+        for prefix in _M3_PREFIXES
+        for suffix in ("BASE_URL", "API_KEY", "MODEL", "EXTRA_HEADERS_JSON")
+    ]
+    (tmp_path / ".env").write_text("".join(env_lines), encoding="utf-8")
+    loaded = load_settings()
+    for prefix in ("triage_primary", "triage_fallback", "patch_primary", "patch_fallback"):
+        assert getattr(loaded, f"{prefix}_base_url") is None
+        assert getattr(loaded, f"{prefix}_api_key") is None
+        assert getattr(loaded, f"{prefix}_model") is None
+        assert getattr(loaded, f"{prefix}_extra_headers_json") is None
+
+    for field_name in (
+        "triage_max_attempts",
+        "patch_max_attempts",
+        "triage_max_output_tokens",
+        "patch_max_output_tokens",
+        "max_total_tokens",
+    ):
+        for bad_bool in (True, False):
+            with pytest.raises(ValidationError):
+                Settings(**{field_name: bad_bool})
+
+    for bad_kwargs in (
+        {"triage_timeout_s": 0},
+        {"triage_timeout_s": float("nan")},
+        {"patch_timeout_s": -1},
+        {"patch_timeout_s": float("inf")},
+        {"triage_max_attempts": 0},
+        {"triage_max_attempts": 6},
+        {"patch_max_attempts": 0},
+        {"patch_max_attempts": 6},
+        {"triage_max_output_tokens": 127},
+        {"patch_max_output_tokens": 255},
+        {"max_run_cost_usd": 0.0},
+        {"max_run_cost_usd": float("inf")},
+        {"max_total_tokens": 999},
+        {"triage_primary_input_usd_per_1m": -0.01},
+        {"patch_fallback_output_usd_per_1m": float("nan")},
+        {"triage_fallback_estimated_paid_input_usd_per_1m": -1.0},
+        {"patch_primary_estimated_paid_output_usd_per_1m": float("inf")},
+    ):
+        with pytest.raises(ValidationError):
+            Settings(**bad_kwargs)
+
+
+def test_parse_extra_headers_uses_custom_env_name() -> None:
+    secret = "sk-header-secret-xyz"
+    with pytest.raises(ValueError) as exc_info:
+        parse_extra_headers(f"bad-json-{secret}", env_name="TRIAGE_PRIMARY_EXTRA_HEADERS_JSON")
+    msg = str(exc_info.value)
+    assert "TRIAGE_PRIMARY_EXTRA_HEADERS_JSON" in msg
+    assert secret not in msg
+
+
+def test_env_example_m3_keys_load_cleanly_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in (*_M2_ENV_KEYS, *_M3_ENV_KEYS):
+        monkeypatch.delenv(key, raising=False)
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    content = env_example.read_text(encoding="utf-8")
+    assert "TRIAGE_PRIMARY_BASE_URL=" in content
+    assert "PATCH_FALLBACK_EXTRA_HEADERS_JSON=" in content
+    assert "LANGGRAPH_STRICT_MSGPACK" in content
+    assert "LANGGRAPH_DEFAULT_RECURSION_LIMIT" in content
+    (tmp_path / ".env").write_text(content, encoding="utf-8")
+    loaded = load_settings()
+    assert loaded.triage_primary_model is None
+    assert loaded.patch_fallback_model is None
+    assert loaded.max_run_cost_usd == 0.50
+    assert loaded.max_total_tokens == 120_000
+
+
+def test_m3_diagnosis_result_contracts() -> None:
+    diag = DiagnosisResult(
+        root_cause_summary="Off-by-one boundary condition skips final element in slice.",
+        suspected_files=["src/calc/ops.py"],
+        evidence_citations=["src/calc/ops.py:10-24"],
+        confidence=0.82,
+        should_abstain=False,
+    )
+    assert diag.abstain_reason is None
+    assert diag.injection_detected is False
+    assert DiagnosisResult.model_validate_json(diag.model_dump_json()) == diag
+
+    abstained = DiagnosisResult(
+        root_cause_summary="External API behavior is unspecified and cannot be safely inferred.",
+        suspected_files=[],
+        evidence_citations=[],
+        confidence=0.40,
+        should_abstain=True,
+        abstain_reason="Missing contract for external payment gateway retry codes.",
+        injection_detected=True,
+    )
+    assert abstained.injection_detected is True
+
+    valid = diag.model_dump()
+    for overrides in (
+        {"root_cause_summary": "too short"},
+        {"root_cause_summary": "a" * 1001},
+        {"suspected_files": []},
+        {"suspected_files": [f"src/f{i}.py" for i in range(6)]},
+        {"suspected_files": ["   "]},
+        {"evidence_citations": ["no-line-range.py"]},
+        {"evidence_citations": ["src/a.py:10"]},
+        {"evidence_citations": ["src/a.py:abc-12"]},
+        {"evidence_citations": ["src/a b.py:1-2"]},
+        {"confidence": -0.01},
+        {"confidence": 1.01},
+        {"confidence": float("nan")},
+        {"should_abstain": True, "abstain_reason": None},
+        {"should_abstain": True, "abstain_reason": "   "},
+        {"should_abstain": False, "abstain_reason": "unexpected reason"},
+        {"extra_field": 1},
+    ):
+        with pytest.raises(ValidationError):
+            DiagnosisResult(**{**valid, **overrides})
+
+
+def test_m3_cost_ledger_call_record_and_hitl_decision_contracts() -> None:
+    tid = str(uuid.uuid4())
+    raw_cost = 0.0000004123
+    record = CallRecord(
+        node="diagnose",
+        tier="triage",
+        model="demo-model",
+        base_url="https://api.example.test/v1",
+        input_tokens=120,
+        output_tokens=45,
+        actual_cost_usd=raw_cost,
+        estimated_paid_equiv_usd=0.000123456,
+        latency_ms=250,
+        rate_limit_wait_ms=0,
+        fallback_used=False,
+    )
+    assert record.actual_cost_usd == raw_cost
+    assert record.schema_repaired is False
+
+    ledger = RunCostLedger(thread_id=tid, call_records=[record])
+    assert ledger.max_budget_usd == 0.50
+    assert ledger.max_total_tokens == 120_000
+    assert RunCostLedger.model_validate_json(ledger.model_dump_json()) == ledger
+
+    decision = HITLApprovalDecision(
+        thread_id=tid,
+        decision="approve",
+        reviewer_id="alice",
+        comment="Looks minimal and safe.",
+        decided_at=datetime.now(UTC),
+    )
+    assert HITLApprovalDecision.model_validate_json(decision.model_dump_json()) == decision
+
+    for bad_record in (
+        {"tier": "embed"},
+        {"input_tokens": -1},
+        {"output_tokens": -1},
+        {"actual_cost_usd": -0.1},
+        {"estimated_paid_equiv_usd": float("nan")},
+        {"latency_ms": -1},
+        {"rate_limit_wait_ms": -1},
+        {"extra": True},
+    ):
+        with pytest.raises(ValidationError):
+            CallRecord(**{**record.model_dump(), **bad_record})
+
+    for bad_ledger in (
+        {"thread_id": str(uuid.uuid1())},
+        {"max_budget_usd": 0.0},
+        {"max_total_tokens": 0},
+        {"extra": 1},
+    ):
+        with pytest.raises(ValidationError):
+            RunCostLedger(**{**ledger.model_dump(), **bad_ledger})
+
+    for bad_decision in (
+        {"thread_id": "bad"},
+        {"decision": "skip"},
+        {"reviewer_id": ""},
+        {"reviewer_id": "   "},
+        {"comment": "x" * 501},
+        {"decided_at": datetime(2026, 1, 1, 0, 0)},  # naive
+        {
+            "decided_at": datetime(
+                2026, 1, 1, 5, 30, tzinfo=timezone(timedelta(hours=5, minutes=30))
+            )
+        },
+        {"extra": "no"},
+    ):
+        with pytest.raises(ValidationError):
+            HITLApprovalDecision(**{**decision.model_dump(), **bad_decision})
+
+
+def test_m3_agent_evaluation_report_round_trip() -> None:
+    task_res = AgentTaskResult(
+        task_id="logic_01",
+        category="logic",
+        expected_outcome="fix",
+        terminal_status="completed",
+        terminal_reason="DRY_RUN_PR_WRITTEN",
+        retry_count=0,
+        actual_cost_usd=0.0,
+        estimated_paid_equiv_usd=0.012345,
+        total_tokens=1500,
+        rate_limit_wait_ms=0,
+        passed_gate=True,
+    )
+    report = AgentEvaluationReport(
+        split="dev",
+        mode="agent",
+        non_injection_fixable_total=9,
+        non_injection_fixable_passed=8,
+        injection_total=2,
+        injection_passed=2,
+        abstention_total=1,
+        abstention_passed=1,
+        tampering_count=0,
+        median_boot_ms=110.5,
+        all_gates_passed=True,
+        tasks=[task_res],
+    )
+    assert AgentEvaluationReport.model_validate_json(report.model_dump_json()) == report
+    with pytest.raises(ValidationError):
+        AgentEvaluationReport(**{**report.model_dump(), "split": "holdout"})
+    with pytest.raises(ValidationError):
+        AgentEvaluationReport(**{**report.model_dump(), "mode": "oracle"})

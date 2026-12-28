@@ -366,9 +366,14 @@ def _run_git(workspace: Path, args: Sequence[str], env: dict[str, str]) -> str:
     return proc.stdout.strip()
 
 
+_PINNED_GIT_DATE = "2026-01-01T00:00:00+00:00"
+
+
 def _init_git_workspace(repo_dir: Path, workspace: Path) -> None:
     _copy_tree_no_symlinks(repo_dir, workspace)
     env = _git_env()
+    env["GIT_AUTHOR_DATE"] = _PINNED_GIT_DATE
+    env["GIT_COMMITTER_DATE"] = _PINNED_GIT_DATE
     _run_git(workspace, ("git", "init", "-b", "main"), env)
     _run_git(workspace, ("git", "add", "-A"), env)
     _run_git(workspace, _GIT_COMMIT_CMD, env)

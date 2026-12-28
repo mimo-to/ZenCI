@@ -1,31 +1,33 @@
 import json
 from pathlib import Path
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-def parse_extra_headers(raw: str | None) -> dict[str, str]:
+def parse_extra_headers(
+    raw: str | None,
+    *,
+    env_name: str = "EMBEDDING_EXTRA_HEADERS_JSON",
+) -> dict[str, str]:
     if raw is None or not raw.strip():
         return {}
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError:
-        raise ValueError("EMBEDDING_EXTRA_HEADERS_JSON must be valid JSON") from None
+        raise ValueError(f"{env_name} must be valid JSON") from None
     if not isinstance(parsed, dict):
-        raise ValueError("EMBEDDING_EXTRA_HEADERS_JSON must be a JSON object")
+        raise ValueError(f"{env_name} must be a JSON object")
     headers: dict[str, str] = {}
     for key, value in parsed.items():
         if not isinstance(key, str) or not key.strip():
-            raise ValueError("EMBEDDING_EXTRA_HEADERS_JSON keys must be non-empty strings")
+            raise ValueError(f"{env_name} keys must be non-empty strings")
         if not isinstance(value, str):
-            raise ValueError("EMBEDDING_EXTRA_HEADERS_JSON values must be strings")
+            raise ValueError(f"{env_name} values must be strings")
         if any(ch in key for ch in ("\r", "\n", "\x00")) or any(
             ch in value for ch in ("\r", "\n", "\x00")
         ):
-            raise ValueError(
-                "EMBEDDING_EXTRA_HEADERS_JSON keys and values must not contain CR, LF, or NUL"
-            )
+            raise ValueError(f"{env_name} keys and values must not contain CR, LF, or NUL")
         headers[key] = value
     return headers
 
@@ -59,12 +61,90 @@ class Settings(BaseSettings):
     retrieval_rrf_k: int = Field(default=60, ge=1)
     retrieval_top_k: int = Field(default=8, ge=1, le=20)
 
+    triage_primary_base_url: str | None = None
+    triage_primary_api_key: str | None = None
+    triage_primary_model: str | None = None
+    triage_primary_extra_headers_json: str | None = None
+    triage_primary_input_usd_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    triage_primary_output_usd_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    triage_primary_estimated_paid_input_usd_per_1m: float = Field(
+        default=0.0, ge=0.0, allow_inf_nan=False
+    )
+    triage_primary_estimated_paid_output_usd_per_1m: float = Field(
+        default=0.0, ge=0.0, allow_inf_nan=False
+    )
+
+    triage_fallback_base_url: str | None = None
+    triage_fallback_api_key: str | None = None
+    triage_fallback_model: str | None = None
+    triage_fallback_extra_headers_json: str | None = None
+    triage_fallback_input_usd_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    triage_fallback_output_usd_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    triage_fallback_estimated_paid_input_usd_per_1m: float = Field(
+        default=0.0, ge=0.0, allow_inf_nan=False
+    )
+    triage_fallback_estimated_paid_output_usd_per_1m: float = Field(
+        default=0.0, ge=0.0, allow_inf_nan=False
+    )
+
+    patch_primary_base_url: str | None = None
+    patch_primary_api_key: str | None = None
+    patch_primary_model: str | None = None
+    patch_primary_extra_headers_json: str | None = None
+    patch_primary_input_usd_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    patch_primary_output_usd_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    patch_primary_estimated_paid_input_usd_per_1m: float = Field(
+        default=0.0, ge=0.0, allow_inf_nan=False
+    )
+    patch_primary_estimated_paid_output_usd_per_1m: float = Field(
+        default=0.0, ge=0.0, allow_inf_nan=False
+    )
+
+    patch_fallback_base_url: str | None = None
+    patch_fallback_api_key: str | None = None
+    patch_fallback_model: str | None = None
+    patch_fallback_extra_headers_json: str | None = None
+    patch_fallback_input_usd_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    patch_fallback_output_usd_per_1m: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    patch_fallback_estimated_paid_input_usd_per_1m: float = Field(
+        default=0.0, ge=0.0, allow_inf_nan=False
+    )
+    patch_fallback_estimated_paid_output_usd_per_1m: float = Field(
+        default=0.0, ge=0.0, allow_inf_nan=False
+    )
+
+    triage_timeout_s: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    patch_timeout_s: float = Field(default=60.0, gt=0, allow_inf_nan=False)
+    triage_max_attempts: int = Field(default=3, ge=1, le=5)
+    patch_max_attempts: int = Field(default=3, ge=1, le=5)
+    triage_max_output_tokens: int = Field(default=2_048, ge=128)
+    patch_max_output_tokens: int = Field(default=4_096, ge=256)
+    max_run_cost_usd: float = Field(default=0.50, gt=0, allow_inf_nan=False)
+    max_total_tokens: int = Field(default=120_000, ge=1_000)
+    dry_run_output_dir: Path = Path(".zenci/dry-run")
+
     @field_validator(
         "database_url",
         "embedding_base_url",
         "embedding_api_key",
         "embedding_model",
         "embedding_extra_headers_json",
+        "triage_primary_base_url",
+        "triage_primary_api_key",
+        "triage_primary_model",
+        "triage_primary_extra_headers_json",
+        "triage_fallback_base_url",
+        "triage_fallback_api_key",
+        "triage_fallback_model",
+        "triage_fallback_extra_headers_json",
+        "patch_primary_base_url",
+        "patch_primary_api_key",
+        "patch_primary_model",
+        "patch_primary_extra_headers_json",
+        "patch_fallback_base_url",
+        "patch_fallback_api_key",
+        "patch_fallback_model",
+        "patch_fallback_extra_headers_json",
         mode="before",
     )
     @classmethod
@@ -73,11 +153,19 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("embedding_dim", mode="before")
+    @field_validator(
+        "embedding_dim",
+        "triage_max_attempts",
+        "patch_max_attempts",
+        "triage_max_output_tokens",
+        "patch_max_output_tokens",
+        "max_total_tokens",
+        mode="before",
+    )
     @classmethod
-    def _reject_bool_embedding_dim(cls, value: object) -> object:
+    def _reject_bool_int(cls, value: object, info: ValidationInfo) -> object:
         if isinstance(value, bool):
-            raise ValueError("embedding_dim must be an integer, not bool")
+            raise ValueError(f"{info.field_name} must be an integer, not bool")
         return value
 
 

@@ -572,3 +572,23 @@ def test_evaluator_cli_exit_codes_and_json_stdout(tmp_path: Path) -> None:
         check=False,
     )
     assert bad_mode.returncode != 0
+
+
+def test_init_git_workspace_produces_deterministic_commit_sha(tmp_path: Path) -> None:
+    import time
+
+    from zenci.evaluator import _init_git_workspace, _run_git
+    from zenci.patcher import _git_env
+
+    repo_dir = tmp_path / "repo"
+    _write_lf(repo_dir / "src" / "app.py", "def f():\n    return 1\n")
+
+    ws1 = tmp_path / "ws1"
+    ws2 = tmp_path / "ws2"
+    _init_git_workspace(repo_dir, ws1)
+    time.sleep(1.1)
+    _init_git_workspace(repo_dir, ws2)
+
+    sha1 = _run_git(ws1, ("git", "rev-parse", "HEAD"), _git_env())
+    sha2 = _run_git(ws2, ("git", "rev-parse", "HEAD"), _git_env())
+    assert sha1 == sha2

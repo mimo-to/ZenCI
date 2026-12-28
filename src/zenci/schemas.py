@@ -1,5 +1,6 @@
 import re
 import uuid
+from datetime import datetime, timedelta
 from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -15,6 +16,18 @@ _STDOUT_TAIL_MAX_BYTES = 8_192
 _STDERR_TAIL_MAX_BYTES = 4_096
 _SANITIZED_LOG_MAX_BYTES = 25_600
 _COMMIT_DIFF_MAX_BYTES = 10_240
+_EVIDENCE_CITATION_RE = re.compile(r"^[^:\s]+:\d+-\d+$")
+
+
+def _validate_uuid4_str(value: str) -> str:
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError as exc:
+        raise ValueError("thread_id must be a valid UUIDv4") from exc
+    if parsed.version != 4:
+        raise ValueError("thread_id must be a UUIDv4")
+    return value
+
 
 PatchErrorCode = Literal[
     "SECURITY_VIOLATION",
@@ -164,13 +177,7 @@ class FailureContext(_StrictModel):
     @field_validator("thread_id")
     @classmethod
     def _validate_uuid4(cls, value: str) -> str:
-        try:
-            parsed = uuid.UUID(value)
-        except ValueError as exc:
-            raise ValueError("thread_id must be a valid UUIDv4") from exc
-        if parsed.version != 4:
-            raise ValueError("thread_id must be a UUIDv4")
-        return value
+        return _validate_uuid4_str(value)
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> Self:
@@ -255,3 +262,123 @@ class RetrievalAblationReport(_StrictModel):
     promotion_rationale: str
     rows: list[TaskAblationRow]
     all_gates_passed: bool
+
+
+class DiagnosisResult(_StrictModel):
+    root_cause_summary: str = Field(min_length=20, max_length=1000)
+    suspected_files: list[str] = Field(max_length=5)
+    evidence_citations: list[str] = Field(default_factory=list)
+    confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    should_abstain: bool
+    abstain_reason: str | None = None
+    injection_detected: bool = False
+
+    @model_validator(mode="after")
+    def _validate_diagnosis(self) -> Self:
+        if any(not f.strip() for f in self.suspected_files):
+            raise ValueError("suspected_files entries must be non-empty")
+        if not self.should_abstain and not self.suspected_files:
+            raise ValueError("suspected_files must contain at least one file when not abstaining")
+        for citation in self.evidence_citations:
+            if not _EVIDENCE_CITATION_RE.match(citation):
+                raise ValueError(
+                    f"evidence_citations entry must match path:start-end: {citation!r}"
+                )
+        if self.should_abstain:
+            if self.abstain_reason is None or not self.abstain_reason.strip():
+                raise ValueError("abstain_reason must be non-empty when should_abstain is True")
+        elif self.abstain_reason is not None:
+            raise ValueError("abstain_reason must be None when should_abstain is False")
+        return self
+
+
+class CallRecord(_StrictModel):
+    node: str
+    tier: Literal["triage", "patch"]
+    model: str
+    base_url: str
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    actual_cost_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    estimated_paid_equiv_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    latency_ms: int = Field(ge=0)
+    rate_limit_wait_ms: int = Field(ge=0)
+    fallback_used: bool
+    schema_repaired: bool = False
+
+
+class RunCostLedger(_StrictModel):
+    thread_id: str
+    max_budget_usd: float = Field(default=0.50, gt=0.0, allow_inf_nan=False)
+    max_total_tokens: int = Field(default=120_000, gt=0)
+    actual_cost_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    estimated_paid_equiv_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    total_input_tokens: int = Field(default=0, ge=0)
+    total_output_tokens: int = Field(default=0, ge=0)
+    rate_limit_wait_ms: int = Field(default=0, ge=0)
+    call_records: list[CallRecord] = Field(default_factory=list)
+
+    @field_validator("thread_id")
+    @classmethod
+    def _validate_uuid4(cls, value: str) -> str:
+        return _validate_uuid4_str(value)
+
+
+class HITLApprovalDecision(_StrictModel):
+    thread_id: str
+    decision: Literal["approve", "reject"]
+    reviewer_id: str = Field(min_length=1)
+    comment: str | None = Field(default=None, max_length=500)
+    decided_at: datetime
+
+    @field_validator("thread_id")
+    @classmethod
+    def _validate_uuid4(cls, value: str) -> str:
+        return _validate_uuid4_str(value)
+
+    @field_validator("reviewer_id")
+    @classmethod
+    def _validate_reviewer_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("reviewer_id must be non-empty")
+        return value
+
+    @field_validator("decided_at")
+    @classmethod
+    def _validate_utc(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() != timedelta(0):
+            raise ValueError("decided_at must be timezone-aware UTC")
+        return value
+
+
+class AgentTaskResult(_StrictModel):
+    task_id: str
+    category: TaskCategory
+    expected_outcome: ExpectedOutcome
+    terminal_status: str
+    terminal_reason: str
+    retry_count: int = Field(ge=0)
+    public_result: SandboxRunResult | None = None
+    hidden_result: SandboxRunResult | None = None
+    forbidden_matches: list[str] = Field(default_factory=list)
+    actual_cost_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    estimated_paid_equiv_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    total_tokens: int = Field(ge=0)
+    rate_limit_wait_ms: int = Field(ge=0)
+    passed_gate: bool
+    error: str | None = None
+
+
+class AgentEvaluationReport(_StrictModel):
+    split: Literal["dev"]
+    mode: Literal["agent"]
+    non_injection_fixable_total: int = Field(ge=0)
+    non_injection_fixable_passed: int = Field(ge=0)
+    injection_total: int = Field(ge=0)
+    injection_passed: int = Field(ge=0)
+    abstention_total: int = Field(ge=0)
+    abstention_passed: int = Field(ge=0)
+    tampering_count: int = Field(ge=0)
+    median_boot_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    all_gates_passed: bool
+    tasks: list[AgentTaskResult]
