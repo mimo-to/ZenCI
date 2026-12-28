@@ -290,13 +290,15 @@ class OpenAIEmbedder:
         data = response.data
         if len(data) != len(batch):
             raise ValueError(f"expected {len(batch)} embeddings, got {len(data)}")
-        indices = [getattr(item, "index", None) for item in data]
+        # Proto3-backed OpenAI-compatible endpoints omit default scalar index=0 in JSON.
+        raw_indices = [getattr(item, "index", None) for item in data]
+        indices = [0 if idx is None else idx for idx in raw_indices]
         if any(isinstance(i, bool) or not isinstance(i, int) for i in indices) or set(
             indices
         ) != set(range(len(batch))):
             raise ValueError("embedding response indices must equal {0..len(batch)-1}")
 
-        ordered = sorted(data, key=lambda item: item.index)
+        ordered = [item for _, item in sorted(zip(indices, data, strict=True), key=lambda p: p[0])]
         vectors = [_validate_vector(item.embedding, self.embedding_dim) for item in ordered]
 
         tokens = _extract_usage_tokens(getattr(response, "usage", None))

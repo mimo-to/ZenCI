@@ -34,7 +34,7 @@ from zenci.schemas import RetrievedSnippet, StackTraceFrame
 
 
 def _make_response(
-    vectors: list[tuple[int, list[float]]], *, total_tokens: int | None = 12
+    vectors: list[tuple[int | bool | str | None, list[float]]], *, total_tokens: int | None = 12
 ) -> SimpleNamespace:
     data = [SimpleNamespace(index=idx, embedding=vec) for idx, vec in vectors]
     usage = None if total_tokens is None else SimpleNamespace(prompt_tokens=total_tokens)
@@ -255,6 +255,11 @@ def test_embedder_rejects_bad_index_and_bad_dimensions_without_retry() -> None:
         bad_responses = [
             _make_response([(0, _unit_vec()), (0, _unit_vec())]),
             _make_response([(0, _unit_vec()), (2, _unit_vec())]),
+            _make_response([(None, _unit_vec()), (None, _unit_vec())]),
+            _make_response([(None, _unit_vec()), (0, _unit_vec())]),
+            _make_response([(None, _unit_vec()), (2, _unit_vec())]),
+            _make_response([(False, _unit_vec()), (1, _unit_vec())]),
+            _make_response([("0", _unit_vec()), (1, _unit_vec())]),
             _make_response([(0, _unit_vec())]),
             _make_response([(0, [0.1] * 1535), (1, _unit_vec())]),
             _make_response([(0, [math.nan] + [0.0] * 1535), (1, _unit_vec())]),
@@ -270,6 +275,24 @@ def test_embedder_rejects_bad_index_and_bad_dimensions_without_retry() -> None:
             with pytest.raises(ValueError):
                 await embedder.embed(["a", "b"])
             assert len(client.embeddings.calls) == 1
+
+    asyncio.run(_run())
+
+
+def test_embedder_accepts_omitted_zero_index_from_proto3() -> None:
+    async def _run() -> None:
+        v0, v1, v2 = _unit_vec(0.1), _unit_vec(0.2), _unit_vec(0.3)
+
+        async def _single(_kwargs: dict[str, Any], _call: int) -> Any:
+            return _make_response([(None, v0)], total_tokens=None)
+
+        async def _batch(_kwargs: dict[str, Any], _call: int) -> Any:
+            return _make_response([(1, v1), (None, v0), (2, v2)], total_tokens=None)
+
+        single = await OpenAIEmbedder(model="m", client=_FakeClient(_single)).embed(["a"])
+        assert single == [v0]
+        batch = await OpenAIEmbedder(model="m", client=_FakeClient(_batch)).embed(["a", "b", "c"])
+        assert batch == [v0, v1, v2]
 
     asyncio.run(_run())
 

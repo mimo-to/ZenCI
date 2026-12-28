@@ -193,7 +193,14 @@ def test_smoke_test_scrubs_secrets_on_stderr_and_json_and_hints_on_auth(
 def test_smoke_test_missing_config_and_bad_dim_exit_1(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(cli, "load_settings", lambda: Settings())
+    empty_settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        database_url=None,
+        embedding_base_url=None,
+        embedding_api_key=None,
+        embedding_model=None,
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: empty_settings)
     rc = cli.main(["smoke-test", "--target", "all", "--json"])
     assert rc == 1
     payload = json.loads(capsys.readouterr().out)

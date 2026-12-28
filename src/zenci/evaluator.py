@@ -1,6 +1,8 @@
 import argparse
+import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -8,20 +10,45 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
+from psycopg_pool import AsyncConnectionPool
 
+from zenci.cli import _collect_secrets, _redact
 from zenci.config import Settings, load_settings
+from zenci.db import create_pool, migrate, verify_db_ready
 from zenci.patcher import _git_env, apply_patch
+from zenci.retrieval.index import (
+    Embedder,
+    OpenAIEmbedder,
+    build_retrieval_query,
+    extract_stack_trace_slices,
+    get_commit_diff,
+    index_repository,
+    query_dense,
+    query_lexical,
+    rank_unique_files,
+    retrieve_git_diff_rg,
+    retrieve_hybrid,
+)
 from zenci.sandbox import _copy_tree_no_symlinks, _remove_entry, capture_snapshot, run_in_sandbox
+from zenci.sanitizer import sanitize_ci_failure
 from zenci.schemas import (
     EvaluationReport,
     PatchProposal,
+    RetrievalAblationReport,
+    RetrievalMethod,
+    RetrievalMethodMetrics,
+    RetrievedSnippet,
     SandboxRunResult,
     SplitName,
+    TaskAblationRow,
     TaskResult,
     TaskSpec,
 )
@@ -31,6 +58,20 @@ _MANIFEST_SKIP_DIRS = frozenset({"__pycache__", ".pytest_cache"})
 _MANIFEST_SKIP_SUFFIXES = (".pyc", ".pyo")
 _MANIFEST_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 _UNSAFE_MANIFEST_CHARS = ("\n", "\r", "\\", " ")
+_ABLATION_METHODS: tuple[RetrievalMethod, ...] = (
+    "git_diff_rg",
+    "dense_only",
+    "lexical_only",
+    "hybrid_rrf",
+)
+_METHOD_TIE_ORDER: tuple[RetrievalMethod, ...] = (
+    "hybrid_rrf",
+    "lexical_only",
+    "dense_only",
+    "git_diff_rg",
+)
+_DB_P95_TARGET_MS = 150.0
+_DB_OPEN_TIMEOUT_S = 5.0
 _GIT_COMMIT_CMD = (
     "git",
     "-c",
@@ -309,7 +350,7 @@ def _load_task(task_dir: Path, split: SplitName) -> _LoadedTask:
     )
 
 
-def _run_git(workspace: Path, args: Sequence[str], env: dict[str, str]) -> None:
+def _run_git(workspace: Path, args: Sequence[str], env: dict[str, str]) -> str:
     proc = subprocess.run(
         args,
         cwd=workspace,
@@ -322,6 +363,7 @@ def _run_git(workspace: Path, args: Sequence[str], env: dict[str, str]) -> None:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"{' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout.strip()
 
 
 def _init_git_workspace(repo_dir: Path, workspace: Path) -> None:
@@ -455,7 +497,7 @@ def _evaluate_task(loaded: _LoadedTask, settings: Settings) -> tuple[TaskResult,
         _remove_entry(outer_tmp)
 
 
-def evaluate_oracle(split: SplitName, *, settings: Settings) -> EvaluationReport:
+def _load_split_tasks(split: SplitName, settings: Settings) -> list[_LoadedTask]:
     split_dir = settings.benchmarks_dir / split
     if not split_dir.is_dir():
         raise ValueError(f"benchmark split directory does not exist: {split_dir}")
@@ -471,7 +513,11 @@ def evaluate_oracle(split: SplitName, *, settings: Settings) -> EvaluationReport
     if not task_dirs:
         raise ValueError(f"benchmark split directory contains no tasks: {split_dir}")
 
-    loaded_tasks = [_load_task(task_dir, split) for task_dir in task_dirs]
+    return [_load_task(task_dir, split) for task_dir in task_dirs]
+
+
+def evaluate_oracle(split: SplitName, *, settings: Settings) -> EvaluationReport:
+    loaded_tasks = _load_split_tasks(split, settings)
 
     results: list[TaskResult] = []
     all_boot_ms: list[int] = []
@@ -522,6 +568,314 @@ def evaluate_oracle(split: SplitName, *, settings: Settings) -> EvaluationReport
     )
 
 
+def _score_ranked_files(
+    ranked_files: Sequence[str], golden_files: Sequence[str]
+) -> tuple[bool, float, float]:
+    golden = set(golden_files)
+    top5 = ranked_files[:5]
+    hits = golden.intersection(top5)
+    recall_at_5 = len(hits) / len(golden)
+    reciprocal_rank = next(
+        (1.0 / rank for rank, path in enumerate(top5, start=1) if path in golden),
+        0.0,
+    )
+    return bool(hits), recall_at_5, reciprocal_rank
+
+
+def _nearest_rank_percentile(values: Sequence[float], p: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, math.ceil(p * len(ordered)) - 1))
+    return ordered[idx]
+
+
+def _method_sort_key(metrics: RetrievalMethodMetrics) -> tuple[float, float, int]:
+    return (
+        -round(metrics.recall_at_5, 9),
+        -round(metrics.mrr, 9),
+        _METHOD_TIE_ORDER.index(metrics.method),
+    )
+
+
+def _select_promoted_method(methods: Sequence[RetrievalMethodMetrics]) -> tuple[str, str]:
+    ranked = sorted(methods, key=_method_sort_key)
+    promoted = ranked[0]
+    by_method = {m.method: m for m in methods}
+    hybrid = by_method["hybrid_rrf"]
+    baselines = [m for m in methods if m.method != "hybrid_rrf"]
+    best_baseline = min(baselines, key=_method_sort_key)
+
+    hybrid_score = (round(hybrid.recall_at_5, 9), round(hybrid.mrr, 9))
+    best_baseline_score = (round(best_baseline.recall_at_5, 9), round(best_baseline.mrr, 9))
+
+    if hybrid_score > best_baseline_score:
+        if hybrid_score[0] > best_baseline_score[0]:
+            rationale = (
+                f"hybrid_rrf promoted over baselines: strictly higher Recall@5 "
+                f"({hybrid.recall_at_5:.3f} vs {best_baseline.method} "
+                f"{best_baseline.recall_at_5:.3f}; MRR {hybrid.mrr:.3f} vs "
+                f"{best_baseline.mrr:.3f})."
+            )
+        else:
+            rationale = (
+                f"hybrid_rrf promoted over baselines: tied Recall@5 "
+                f"({hybrid.recall_at_5:.3f}) and strictly higher MRR "
+                f"({hybrid.mrr:.3f} vs {best_baseline.method} {best_baseline.mrr:.3f})."
+            )
+    elif hybrid_score == best_baseline_score:
+        tied = [
+            m.method
+            for m in baselines
+            if (round(m.recall_at_5, 9), round(m.mrr, 9)) == hybrid_score
+        ]
+        rationale = (
+            f"hybrid_rrf tied {', '.join(tied)} on Recall@5={hybrid.recall_at_5:.3f} and "
+            f"MRR={hybrid.mrr:.3f}; selected via deterministic tie-break order "
+            f"{_METHOD_TIE_ORDER}."
+        )
+    else:
+        rationale = (
+            f"hybrid_rrf did not beat {promoted.method} "
+            f"(hybrid Recall@5={hybrid.recall_at_5:.3f}, MRR={hybrid.mrr:.3f} vs "
+            f"{promoted.method} Recall@5={promoted.recall_at_5:.3f}, MRR={promoted.mrr:.3f})."
+        )
+    return promoted.method, rationale
+
+
+async def _run_retrieval_method(
+    method: RetrievalMethod,
+    *,
+    pool: AsyncConnectionPool[Any],
+    repo_full_name: str,
+    commit_sha: str,
+    workspace: Path,
+    allowlisted_paths: Sequence[str],
+    query: str,
+    query_embedding: Sequence[float],
+    settings: Settings,
+) -> list[RetrievedSnippet]:
+    if method == "git_diff_rg":
+        return retrieve_git_diff_rg(
+            workspace, allowlisted_paths, query, top_k=settings.retrieval_top_k
+        )
+    if method == "dense_only":
+        return await query_dense(
+            pool,
+            repo_full_name=repo_full_name,
+            commit_sha=commit_sha,
+            query_embedding=query_embedding,
+            limit=settings.retrieval_top_k,
+        )
+    if method == "lexical_only":
+        return await query_lexical(
+            pool,
+            repo_full_name=repo_full_name,
+            commit_sha=commit_sha,
+            query=query,
+            rrf_k=settings.retrieval_rrf_k,
+            top_k=settings.retrieval_top_k,
+        )
+    return await retrieve_hybrid(
+        pool,
+        repo_full_name=repo_full_name,
+        commit_sha=commit_sha,
+        query=query,
+        query_embedding=query_embedding,
+        rrf_k=settings.retrieval_rrf_k,
+        top_k=settings.retrieval_top_k,
+    )
+
+
+def _summarize_method_metrics(
+    method: RetrievalMethod, rows: Sequence[TaskAblationRow]
+) -> RetrievalMethodMetrics:
+    total = len(rows)
+    latencies = [row.latency_ms for row in rows]
+    return RetrievalMethodMetrics(
+        method=method,
+        recall_at_5=sum(row.recall_at_5 for row in rows) / total,
+        mrr=sum(row.reciprocal_rank for row in rows) / total,
+        hits_at_5=sum(1 for row in rows if row.hit_at_5),
+        total_tasks=total,
+        p50_latency_ms=_nearest_rank_percentile(latencies, 0.50),
+        p95_latency_ms=_nearest_rank_percentile(latencies, 0.95),
+        recall_at_5_with_anchors=sum(row.recall_at_5_with_anchors for row in rows) / total,
+        mrr_with_anchors=sum(row.reciprocal_rank_with_anchors for row in rows) / total,
+    )
+
+
+async def evaluate_retrieval_ablation(
+    split: SplitName,
+    *,
+    settings: Settings,
+    pool: AsyncConnectionPool[Any],
+    embedder: Embedder,
+) -> RetrievalAblationReport:
+    if split != "dev":
+        raise ValueError("retrieval-ablation is only allowed for split='dev'")
+
+    retrieval_tasks = [
+        t for t in _load_split_tasks(split, settings) if t.spec.category == "retrieval"
+    ]
+    if not retrieval_tasks:
+        raise ValueError(f"benchmark split {split!r} contains no retrieval tasks")
+    for loaded in retrieval_tasks:
+        if not loaded.spec.golden_files:
+            raise ValueError(
+                f"{loaded.spec.task_id}: retrieval task requires non-empty golden_files"
+            )
+
+    health = await verify_db_ready(pool)
+    embedding_model = getattr(embedder, "model", None) or settings.embedding_model or "unknown"
+
+    rows: list[TaskAblationRow] = []
+    for loaded in retrieval_tasks:
+        spec = loaded.spec
+        raw_log = (settings.benchmarks_dir / split / spec.task_id / "ci_failure.log").read_text(
+            encoding="utf-8"
+        )
+        outer_tmp = Path(tempfile.mkdtemp(prefix="zenci-ablate-"))
+        try:
+            os.chmod(outer_tmp, 0o700)
+            workspace = outer_tmp / "workspace"
+            _init_git_workspace(loaded.repo_dir, workspace)
+            commit_sha = _run_git(workspace, ("git", "rev-parse", "HEAD"), _git_env())
+            commit_diff = get_commit_diff(workspace)
+            repo_full_name = f"zenci-bench/{spec.task_id}"
+            ctx = sanitize_ci_failure(
+                raw_log,
+                thread_id=str(uuid.uuid4()),
+                repo_full_name=repo_full_name,
+                commit_sha=commit_sha,
+                commit_diff=commit_diff,
+                allowlisted_paths=spec.allowlisted_paths,
+            )
+            query = build_retrieval_query(ctx)
+            await index_repository(
+                pool,
+                repo_full_name=repo_full_name,
+                commit_sha=commit_sha,
+                repo_root=workspace,
+                allowlisted_paths=spec.allowlisted_paths,
+                embedder=embedder,
+                force=False,
+            )
+            query_embedding = (await embedder.embed([query]))[0]
+            anchors = extract_stack_trace_slices(
+                workspace, spec.allowlisted_paths, ctx.stack_trace_frames
+            )
+
+            for method in _ABLATION_METHODS:
+                await _run_retrieval_method(
+                    method,
+                    pool=pool,
+                    repo_full_name=repo_full_name,
+                    commit_sha=commit_sha,
+                    workspace=workspace,
+                    allowlisted_paths=spec.allowlisted_paths,
+                    query=query,
+                    query_embedding=query_embedding,
+                    settings=settings,
+                )
+                t0 = time.perf_counter()
+                snippets = await _run_retrieval_method(
+                    method,
+                    pool=pool,
+                    repo_full_name=repo_full_name,
+                    commit_sha=commit_sha,
+                    workspace=workspace,
+                    allowlisted_paths=spec.allowlisted_paths,
+                    query=query,
+                    query_embedding=query_embedding,
+                    settings=settings,
+                )
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+
+                ranked_files = rank_unique_files(snippets)
+                hit_at_5, recall_at_5, rr = _score_ranked_files(ranked_files, spec.golden_files)
+                ranked_with_anchors = rank_unique_files([*anchors, *snippets])
+                hit_a, recall_a, rr_a = _score_ranked_files(ranked_with_anchors, spec.golden_files)
+
+                rows.append(
+                    TaskAblationRow(
+                        task_id=spec.task_id,
+                        golden_files=list(spec.golden_files),
+                        method=method,
+                        ranked_files=ranked_files,
+                        hit_at_5=hit_at_5,
+                        recall_at_5=recall_at_5,
+                        reciprocal_rank=rr,
+                        hit_at_5_with_anchors=hit_a,
+                        recall_at_5_with_anchors=recall_a,
+                        reciprocal_rank_with_anchors=rr_a,
+                        latency_ms=latency_ms,
+                    )
+                )
+        finally:
+            _remove_entry(outer_tmp)
+
+    methods = [
+        _summarize_method_metrics(method, [r for r in rows if r.method == method])
+        for method in _ABLATION_METHODS
+    ]
+    promoted_method, promotion_rationale = _select_promoted_method(methods)
+    hybrid_metrics = next(m for m in methods if m.method == "hybrid_rrf")
+    task_count = len(retrieval_tasks)
+    all_gates_passed = task_count > 0 and hybrid_metrics.p95_latency_ms < _DB_P95_TARGET_MS
+
+    return RetrievalAblationReport(
+        split="dev",
+        mode="retrieval-ablation",
+        task_count=task_count,
+        db_pgvector_version=health.pgvector_version,
+        embedding_model=embedding_model,
+        methods=methods,
+        promoted_method=promoted_method,
+        promotion_rationale=promotion_rationale,
+        rows=rows,
+        all_gates_passed=all_gates_passed,
+    )
+
+
+async def _run_ablation_cli(settings: Settings) -> RetrievalAblationReport:
+    if not settings.database_url:
+        raise ValueError("DATABASE_URL is required for --mode retrieval-ablation")
+    if not settings.embedding_api_key:
+        raise ValueError("EMBEDDING_API_KEY is required for --mode retrieval-ablation")
+    pool = create_pool(settings.database_url, min_size=1, max_size=4)
+    embedder = OpenAIEmbedder.from_settings(settings)
+    try:
+        await pool.open(wait=True, timeout=_DB_OPEN_TIMEOUT_S)
+        await migrate(pool)
+        return await evaluate_retrieval_ablation(
+            "dev", settings=settings, pool=pool, embedder=embedder
+        )
+    finally:
+        try:
+            await embedder.aclose()
+        finally:
+            await pool.close()
+
+
+def _format_ablation_summary(report: RetrievalAblationReport) -> str:
+    status = "PASS" if report.all_gates_passed else "FAIL"
+    lines = [
+        f"[{status}] split={report.split} mode={report.mode} "
+        f"tasks={report.task_count} pgvector={report.db_pgvector_version} "
+        f"model={report.embedding_model} promoted={report.promoted_method}"
+    ]
+    for m in report.methods:
+        lines.append(
+            f"  - {m.method}: Recall@5={m.recall_at_5:.3f} MRR@5={m.mrr:.3f} "
+            f"Hit@5={m.hits_at_5}/{m.total_tasks} "
+            f"p50={m.p50_latency_ms:.2f}ms p95={m.p95_latency_ms:.2f}ms "
+            f"(with_anchors: R@5={m.recall_at_5_with_anchors:.3f} MRR@5={m.mrr_with_anchors:.3f})"
+        )
+    lines.append(f"  rationale: {report.promotion_rationale}")
+    return "\n".join(lines) + "\n"
+
+
 def _format_summary(report: EvaluationReport) -> str:
     status = "PASS" if report.all_gates_passed else "FAIL"
     lines = [
@@ -544,14 +898,24 @@ def _format_summary(report: EvaluationReport) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ZenCI offline benchmark evaluator.")
     parser.add_argument("--split", choices=("dev", "holdout"), default="dev")
-    parser.add_argument("--mode", choices=("oracle",), default="oracle")
+    parser.add_argument("--mode", choices=("oracle", "retrieval-ablation"), default="oracle")
     args = parser.parse_args(argv)
 
+    if args.split == "holdout" and args.mode == "retrieval-ablation":
+        parser.error("--mode retrieval-ablation is only allowed with --split dev (never holdout)")
+
+    settings: Settings | None = None
     try:
         settings = load_settings()
+        if args.mode == "retrieval-ablation":
+            ablation_report = asyncio.run(_run_ablation_cli(settings))
+            sys.stdout.write(ablation_report.model_dump_json(indent=2) + "\n")
+            sys.stderr.write(_format_ablation_summary(ablation_report))
+            return 0 if ablation_report.all_gates_passed else 1
         report = evaluate_oracle(args.split, settings=settings)
     except Exception as exc:
-        sys.stderr.write(f"[ERROR] {exc}\n")
+        secrets = _collect_secrets(settings) if settings is not None else ()
+        sys.stderr.write(f"[ERROR] {_redact(str(exc), secrets)}\n")
         return 1
 
     sys.stdout.write(report.model_dump_json(indent=2) + "\n")
