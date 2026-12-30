@@ -8,12 +8,14 @@ import re
 import subprocess
 import tempfile
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command, interrupt
@@ -22,6 +24,7 @@ from psycopg_pool import AsyncConnectionPool
 from zenci.graph.state import ZenCIState
 from zenci.llm.router import BudgetExceededError, RouterError
 from zenci.mcp_server import MCPToolCallError, call_mcp_tool, mcp_stdio_session
+from zenci.observability import Observability, RunTrace, SpanHandle, current_trace, suspend_trace
 from zenci.patcher import PatchError, _git_env, apply_patch
 from zenci.retrieval.index import (
     Embedder,
@@ -33,6 +36,7 @@ from zenci.retrieval.index import (
 from zenci.sandbox import _copy_tree_no_symlinks, _remove_entry, capture_snapshot
 from zenci.sanitizer import sanitize_ci_failure
 from zenci.schemas import (
+    CallRecord,
     DiagnosisResult,
     HITLApprovalDecision,
     PatchProposal,
@@ -131,6 +135,111 @@ class _WorkspaceTracker:
 _ACTIVE_TRACKER: contextvars.ContextVar[_WorkspaceTracker | None] = contextvars.ContextVar(
     "_zenci_active_workspace_tracker", default=None
 )
+_GRAPH_OBS_LOCK = threading.Lock()
+_GRAPH_OBSERVABILITY: weakref.WeakKeyDictionary[Any, tuple[Observability, str]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _lookup_graph_obs(graph: Any) -> tuple[Observability | None, str]:
+    with _GRAPH_OBS_LOCK:
+        entry = _GRAPH_OBSERVABILITY.get(graph)
+    if entry is None:
+        return None, "dev"
+    return entry
+
+
+@contextmanager
+def _node_span(
+    name: str,
+    *,
+    input: Any = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> Iterator[SpanHandle | None]:
+    trace = current_trace()
+    if trace is None:
+        yield None
+        return
+    with trace.span(name, input=input, metadata=metadata) as handle:
+        yield handle
+
+
+@contextmanager
+def _mcp_span(
+    tool_name: str,
+    args: Mapping[str, Any] | None = None,
+) -> Iterator[SpanHandle | None]:
+    trace = current_trace()
+    if trace is None:
+        yield None
+        return
+    with trace.mcp_tool_span(tool_name, args=args) as handle:
+        yield handle
+
+
+def _record_new_generations(
+    records: Sequence[CallRecord],
+    *,
+    input: Any = None,
+    output: Any = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> None:
+    trace = current_trace()
+    if trace is None or not records:
+        return
+    last_idx = len(records) - 1
+    for idx, record in enumerate(records):
+        trace.record_generation(
+            record,
+            input=input,
+            output=output if idx == last_idx else None,
+            metadata=metadata,
+        )
+
+
+def _record_trace_outcome(
+    trace: RunTrace | None,
+    result: Mapping[str, Any],
+    *,
+    split: str,
+    fallback_repo: str = "",
+) -> None:
+    if trace is None:
+        return
+    if result.get("__interrupt__"):
+        status = "paused_hitl"
+        reason: str | None = "AWAITING_APPROVAL"
+    else:
+        status = str(result.get("terminal_status") or "unknown")
+        raw_reason = result.get("terminal_reason")
+        reason = str(raw_reason) if raw_reason is not None else None
+    ledger: RunCostLedger | None = result.get("cost_ledger")
+    meta: dict[str, Any] = {}
+    fallback_used = False
+    if ledger is not None:
+        fallback_used = any(r.fallback_used for r in ledger.call_records)
+        meta.update(
+            {
+                "actual_cost_usd": ledger.actual_cost_usd,
+                "estimated_paid_equiv_usd": ledger.estimated_paid_equiv_usd,
+                "total_input_tokens": ledger.total_input_tokens,
+                "total_output_tokens": ledger.total_output_tokens,
+                "rate_limit_wait_ms": ledger.rate_limit_wait_ms,
+            }
+        )
+    if result.get("draft_pr_url"):
+        meta["draft_pr_url"] = str(result["draft_pr_url"])
+    trace.update_outcome(
+        status=status,
+        reason=reason,
+        repo_full_name=str(result.get("repo_full_name") or fallback_repo),
+        split=split,
+        retry_count=int(result.get("retry_count") or 0),
+        fallback_used=fallback_used,
+        injection_detected=bool(result.get("injection_detected", False)),
+        output={"terminal_status": status, "terminal_reason": reason},
+        metadata=meta or None,
+    )
 
 
 @contextmanager
@@ -361,333 +470,549 @@ def build_workflow(
     retrieval_top_k: int = 8,
     abstention_confidence_threshold: float = ABSTENTION_CONFIDENCE_THRESHOLD,
     max_retries: int = MAX_RETRIES,
+    observability: Observability | None = None,
+    split: str = "dev",
 ) -> CompiledStateGraph[Any]:
     default_dry_run_dir = Path(dry_run_output_dir)
 
     def ingest_run(state: ZenCIState) -> dict[str, Any]:
         thread_id = state["thread_id"]
-        ctx = sanitize_ci_failure(
-            state.get("raw_ci_log") or "",
-            thread_id=thread_id,
-            repo_full_name=state["repo_full_name"],
-            commit_sha=state["commit_sha"],
-            commit_diff=state.get("commit_diff") or "",
-            allowlisted_paths=state["allowlisted_paths"],
-        )
-        ledger = state.get("cost_ledger") or RunCostLedger(thread_id=thread_id)
-        if ledger.thread_id != thread_id:
-            raise ValueError(
-                f"cost_ledger.thread_id {ledger.thread_id!r} != state thread_id {thread_id!r}"
+        with _node_span(
+            "ingest_run",
+            input={
+                "thread_id": thread_id,
+                "repo_full_name": state["repo_full_name"],
+                "commit_sha": state["commit_sha"],
+            },
+        ) as span:
+            ctx = sanitize_ci_failure(
+                state.get("raw_ci_log") or "",
+                thread_id=thread_id,
+                repo_full_name=state["repo_full_name"],
+                commit_sha=state["commit_sha"],
+                commit_diff=state.get("commit_diff") or "",
+                allowlisted_paths=state["allowlisted_paths"],
             )
-        return {
-            "failure_context": ctx,
-            "raw_ci_log": "",
-            "retry_count": int(state.get("retry_count", 0)),
-            "error_delta": state.get("error_delta") or "",
-            "unified_diff": state.get("unified_diff") or "",
-            "cost_ledger": ledger,
-            "injection_detected": bool(state.get("injection_detected", False)),
-            "terminal_status": "running",
-            "terminal_reason": None,
-        }
+            ledger = state.get("cost_ledger") or RunCostLedger(thread_id=thread_id)
+            if ledger.thread_id != thread_id:
+                raise ValueError(
+                    f"cost_ledger.thread_id {ledger.thread_id!r} != state thread_id {thread_id!r}"
+                )
+            if span is not None:
+                span.set_output(
+                    {
+                        "failing_test_count": len(ctx.failing_test_ids),
+                        "stack_trace_frame_count": len(ctx.stack_trace_frames),
+                    }
+                )
+            return {
+                "failure_context": ctx,
+                "raw_ci_log": "",
+                "retry_count": int(state.get("retry_count", 0)),
+                "error_delta": state.get("error_delta") or "",
+                "unified_diff": state.get("unified_diff") or "",
+                "cost_ledger": ledger,
+                "injection_detected": bool(state.get("injection_detected", False)),
+                "terminal_status": "running",
+                "terminal_reason": None,
+            }
 
     async def retrieve_context(state: ZenCIState) -> dict[str, Any]:
-        ws_path, snap_path = ensure_workspace(state, apply_diff=False)
         ctx = state["failure_context"]
         assert ctx is not None
+        with _node_span(
+            "retrieve_context",
+            input={"repo_full_name": ctx.repo_full_name, "commit_sha": ctx.commit_sha},
+        ) as span:
+            ws_path, snap_path = ensure_workspace(state, apply_diff=False)
 
-        if pool is not None and embedder is not None:
-            await index_repository(
-                pool,
-                repo_full_name=ctx.repo_full_name,
-                commit_sha=ctx.commit_sha,
-                repo_root=Path(ws_path),
-                allowlisted_paths=ctx.allowlisted_paths,
-                embedder=embedder,
-                force=False,
-            )
-
-        query = build_retrieval_query(ctx)
-        ranked: list[RetrievedSnippet] = []
-        if query:
-            async with mcp_session_factory(env=mcp_env) as session:
-                raw_snippets = await call_mcp_tool(
-                    session,
-                    "retrieve_code_context",
-                    {
-                        "repo_full_name": ctx.repo_full_name,
-                        "commit_sha": ctx.commit_sha,
-                        "query": query,
-                        "top_k": retrieval_top_k,
-                    },
+            if pool is not None and embedder is not None:
+                await index_repository(
+                    pool,
+                    repo_full_name=ctx.repo_full_name,
+                    commit_sha=ctx.commit_sha,
+                    repo_root=Path(ws_path),
+                    allowlisted_paths=ctx.allowlisted_paths,
+                    embedder=embedder,
+                    force=False,
                 )
-            if isinstance(raw_snippets, list):
-                ranked = [RetrievedSnippet.model_validate(item) for item in raw_snippets]
 
-        anchors = extract_stack_trace_slices(
-            Path(ws_path), ctx.allowlisted_paths, ctx.stack_trace_frames
-        )
-        assembled = assemble_context_snippets(
-            anchors, ranked, max_tokens=retrieval_max_context_tokens
-        )
-        return {
-            "workspace_path": ws_path,
-            "clean_snapshot_path": snap_path,
-            "retrieved_chunks": [s.model_dump(mode="json") for s in assembled],
-        }
+            query = build_retrieval_query(ctx)
+            ranked: list[RetrievedSnippet] = []
+            if query:
+                mcp_args = {
+                    "repo_full_name": ctx.repo_full_name,
+                    "commit_sha": ctx.commit_sha,
+                    "query": query,
+                    "top_k": retrieval_top_k,
+                }
+                async with mcp_session_factory(env=mcp_env) as session:
+                    with _mcp_span("retrieve_code_context", mcp_args) as mspan:
+                        raw_snippets = await call_mcp_tool(
+                            session,
+                            "retrieve_code_context",
+                            mcp_args,
+                        )
+                        if mspan is not None:
+                            mspan.set_output(
+                                {
+                                    "snippet_count": (
+                                        len(raw_snippets) if isinstance(raw_snippets, list) else 0
+                                    )
+                                }
+                            )
+                if isinstance(raw_snippets, list):
+                    ranked = [RetrievedSnippet.model_validate(item) for item in raw_snippets]
+
+            anchors = extract_stack_trace_slices(
+                Path(ws_path), ctx.allowlisted_paths, ctx.stack_trace_frames
+            )
+            assembled = assemble_context_snippets(
+                anchors, ranked, max_tokens=retrieval_max_context_tokens
+            )
+            if span is not None:
+                span.set_output({"retrieved_chunk_count": len(assembled)})
+            return {
+                "workspace_path": ws_path,
+                "clean_snapshot_path": snap_path,
+                "retrieved_chunks": [s.model_dump(mode="json") for s in assembled],
+            }
+
+    async def _invoke_llm(
+        *,
+        tier: str,
+        node: str,
+        messages: list[dict[str, str]],
+        response_model: type[Any],
+        ledger: RunCostLedger,
+        span: SpanHandle | None,
+    ) -> tuple[Any | None, dict[str, Any] | None]:
+        start_idx = len(ledger.call_records)
+        try:
+            result = await router.complete_structured(tier, node, messages, response_model, ledger)
+        except BudgetExceededError:
+            reason = "BUDGET_EXCEEDED"
+            _record_new_generations(
+                ledger.call_records[start_idx:],
+                input=messages,
+                metadata={"terminal_reason": reason},
+            )
+            if span is not None:
+                span.set_error(reason)
+                span.set_output({"terminal_status": "failed", "terminal_reason": reason})
+            return None, {
+                "cost_ledger": ledger,
+                "terminal_status": "failed",
+                "terminal_reason": reason,
+            }
+        except RouterError:
+            reason = "LLM_ERROR"
+            _record_new_generations(
+                ledger.call_records[start_idx:],
+                input=messages,
+                metadata={"terminal_reason": reason},
+            )
+            if span is not None:
+                span.set_error(reason)
+                span.set_output({"terminal_status": "failed", "terminal_reason": reason})
+            return None, {
+                "cost_ledger": ledger,
+                "terminal_status": "failed",
+                "terminal_reason": reason,
+            }
+        except BaseException as exc:
+            _record_new_generations(
+                ledger.call_records[start_idx:],
+                input=messages,
+                metadata={"error": exc.__class__.__name__},
+            )
+            raise
+        return result, None
 
     async def diagnose(state: ZenCIState) -> dict[str, Any]:
         # Deep-copy ledger so mid-call exceptions never mutate checkpointed state in place.
         ledger = state["cost_ledger"].model_copy(deep=True)
+        start_idx = len(ledger.call_records)
         messages = _build_diagnose_messages(state)
-        try:
-            diagnosis = await router.complete_structured(
-                "triage", "diagnose", messages, DiagnosisResult, ledger
+        with _node_span(
+            "diagnose",
+            input={
+                "repo_full_name": state["repo_full_name"],
+                "chunk_count": len(state.get("retrieved_chunks") or []),
+            },
+        ) as span:
+            diagnosis, err_state = await _invoke_llm(
+                tier="triage",
+                node="diagnose",
+                messages=messages,
+                response_model=DiagnosisResult,
+                ledger=ledger,
+                span=span,
             )
-        except BudgetExceededError:
-            return {
-                "cost_ledger": ledger,
-                "terminal_status": "failed",
-                "terminal_reason": "BUDGET_EXCEEDED",
-            }
-        except RouterError:
-            return {
-                "cost_ledger": ledger,
-                "terminal_status": "failed",
-                "terminal_reason": "LLM_ERROR",
-            }
-
-        if diagnosis.injection_detected:
-            _logger.warning(
-                "Prompt injection detected for thread %s (alert only; continuing)",
-                state["thread_id"],
+            if err_state is not None:
+                return err_state
+            assert diagnosis is not None
+            _record_new_generations(
+                ledger.call_records[start_idx:],
+                input=messages,
+                output=diagnosis.model_dump(mode="json"),
             )
 
-        if diagnosis.should_abstain or diagnosis.confidence < abstention_confidence_threshold:
+            if diagnosis.injection_detected:
+                _logger.warning(
+                    "Prompt injection detected for thread %s (alert only; continuing)",
+                    state["thread_id"],
+                )
+
+            if diagnosis.should_abstain or diagnosis.confidence < abstention_confidence_threshold:
+                if span is not None:
+                    span.set_output(
+                        {
+                            "confidence": diagnosis.confidence,
+                            "should_abstain": diagnosis.should_abstain,
+                            "injection_detected": diagnosis.injection_detected,
+                            "terminal_status": "abstained",
+                            "terminal_reason": "ABSTAINED",
+                        }
+                    )
+                return {
+                    "diagnosis": diagnosis,
+                    "cost_ledger": ledger,
+                    "injection_detected": diagnosis.injection_detected,
+                    "terminal_status": "abstained",
+                    "terminal_reason": "ABSTAINED",
+                }
+            if span is not None:
+                span.set_output(
+                    {
+                        "confidence": diagnosis.confidence,
+                        "should_abstain": diagnosis.should_abstain,
+                        "injection_detected": diagnosis.injection_detected,
+                    }
+                )
             return {
                 "diagnosis": diagnosis,
                 "cost_ledger": ledger,
                 "injection_detected": diagnosis.injection_detected,
-                "terminal_status": "abstained",
-                "terminal_reason": "ABSTAINED",
             }
-        return {
-            "diagnosis": diagnosis,
-            "cost_ledger": ledger,
-            "injection_detected": diagnosis.injection_detected,
-        }
 
     async def generate_patch(state: ZenCIState) -> dict[str, Any]:
         attempt_number = int(state.get("retry_count", 0)) + 1
         ledger = state["cost_ledger"].model_copy(deep=True)
+        start_idx = len(ledger.call_records)
         messages = _build_patch_messages(state, attempt_number)
-        try:
-            proposal = await router.complete_structured(
-                "patch", "generate_patch", messages, PatchProposal, ledger
+        with _node_span("generate_patch", input={"attempt_number": attempt_number}) as span:
+            proposal, err_state = await _invoke_llm(
+                tier="patch",
+                node="generate_patch",
+                messages=messages,
+                response_model=PatchProposal,
+                ledger=ledger,
+                span=span,
             )
-        except BudgetExceededError:
-            return {
-                "cost_ledger": ledger,
-                "terminal_status": "failed",
-                "terminal_reason": "BUDGET_EXCEEDED",
-            }
-        except RouterError:
-            return {
-                "cost_ledger": ledger,
-                "terminal_status": "failed",
-                "terminal_reason": "LLM_ERROR",
-            }
-        normalized = proposal.model_copy(update={"attempt_number": attempt_number})
-        return {"patch_proposal": normalized, "cost_ledger": ledger}
+            if err_state is not None:
+                return err_state
+            assert proposal is not None
+            normalized = proposal.model_copy(update={"attempt_number": attempt_number})
+            _record_new_generations(
+                ledger.call_records[start_idx:],
+                input=messages,
+                output=normalized.model_dump(mode="json"),
+            )
+            if span is not None:
+                span.set_output(
+                    {"attempt_number": attempt_number, "edit_count": len(normalized.edits)}
+                )
+            return {"patch_proposal": normalized, "cost_ledger": ledger}
 
     def apply_patch_node(state: ZenCIState) -> dict[str, Any]:
-        ws_path, snap_path = ensure_workspace(state, apply_diff=False)
-        proposal = state["patch_proposal"]
-        assert proposal is not None
         retry_count = int(state.get("retry_count", 0))
-        try:
-            diff = apply_patch(Path(ws_path), proposal, state["allowlisted_paths"], reset=True)
-            if not diff.strip():
-                raise PatchError(
-                    "NO_OP_EDIT",
-                    "patch produced empty diff",
-                    retryable=True,
-                )
-        except PatchError as exc:
-            delta = truncate_error_delta(f"PatchError({exc.code}): {exc.message}")
-            if not exc.retryable:
-                return {
-                    "workspace_path": ws_path,
-                    "clean_snapshot_path": snap_path,
-                    "unified_diff": "",
-                    "error_delta": delta,
-                    "terminal_status": "failed",
-                    "terminal_reason": "SECURITY_VIOLATION",
-                }
-            if retry_count < max_retries:
-                return {
-                    "workspace_path": ws_path,
-                    "clean_snapshot_path": snap_path,
-                    "unified_diff": "",
-                    "retry_count": retry_count + 1,
-                    "error_delta": delta,
-                }
-            return {
-                "workspace_path": ws_path,
-                "clean_snapshot_path": snap_path,
-                "unified_diff": "",
-                "error_delta": delta,
-                "terminal_status": "failed",
-                "terminal_reason": "MAX_RETRIES_EXCEEDED",
-            }
-        return {
-            "workspace_path": ws_path,
-            "clean_snapshot_path": snap_path,
-            "unified_diff": diff,
-        }
-
-    async def verify_sandbox(state: ZenCIState) -> dict[str, Any]:
-        ws_path, snap_path = ensure_workspace(state, apply_diff=True)
-        retry_count = int(state.get("retry_count", 0))
-        pytest_args = list(state.get("pytest_args") or ["-q"])
-        try:
-            async with mcp_session_factory(env=mcp_env) as session:
-                raw_result = await call_mcp_tool(
-                    session,
-                    "run_sandbox_tests",
-                    {
+        with _node_span("apply_patch", input={"retry_count": retry_count}) as span:
+            ws_path, snap_path = ensure_workspace(state, apply_diff=False)
+            proposal = state["patch_proposal"]
+            assert proposal is not None
+            try:
+                diff = apply_patch(Path(ws_path), proposal, state["allowlisted_paths"], reset=True)
+                if not diff.strip():
+                    raise PatchError(
+                        "NO_OP_EDIT",
+                        "patch produced empty diff",
+                        retryable=True,
+                    )
+            except PatchError as exc:
+                delta = truncate_error_delta(f"PatchError({exc.code}): {exc.message}")
+                if not exc.retryable:
+                    if span is not None:
+                        span.set_error(delta)
+                        span.set_output(
+                            {
+                                "applied": False,
+                                "terminal_status": "failed",
+                                "terminal_reason": "SECURITY_VIOLATION",
+                            }
+                        )
+                    return {
                         "workspace_path": ws_path,
                         "clean_snapshot_path": snap_path,
-                        "pytest_args": pytest_args,
-                        "suite_type": "public",
-                    },
-                )
-        except MCPToolCallError as exc:
-            delta = truncate_error_delta(str(exc))
-            msg_lower = exc.message.lower()
-            if any(marker in msg_lower for marker in _MCP_SECURITY_MARKERS):
+                        "unified_diff": "",
+                        "error_delta": delta,
+                        "terminal_status": "failed",
+                        "terminal_reason": "SECURITY_VIOLATION",
+                    }
+                if retry_count < max_retries:
+                    if span is not None:
+                        span.set_output({"applied": False, "retry_count": retry_count + 1})
+                    return {
+                        "workspace_path": ws_path,
+                        "clean_snapshot_path": snap_path,
+                        "unified_diff": "",
+                        "retry_count": retry_count + 1,
+                        "error_delta": delta,
+                    }
+                if span is not None:
+                    span.set_error(delta)
+                    span.set_output(
+                        {
+                            "applied": False,
+                            "terminal_status": "failed",
+                            "terminal_reason": "MAX_RETRIES_EXCEEDED",
+                        }
+                    )
+                return {
+                    "workspace_path": ws_path,
+                    "clean_snapshot_path": snap_path,
+                    "unified_diff": "",
+                    "error_delta": delta,
+                    "terminal_status": "failed",
+                    "terminal_reason": "MAX_RETRIES_EXCEEDED",
+                }
+            if span is not None:
+                span.set_output({"applied": True, "diff_bytes": len(diff.encode("utf-8"))})
+            return {
+                "workspace_path": ws_path,
+                "clean_snapshot_path": snap_path,
+                "unified_diff": diff,
+            }
+
+    async def verify_sandbox(state: ZenCIState) -> dict[str, Any]:
+        retry_count = int(state.get("retry_count", 0))
+        pytest_args = list(state.get("pytest_args") or ["-q"])
+        with _node_span(
+            "verify_sandbox",
+            input={"retry_count": retry_count, "pytest_args": pytest_args},
+        ) as span:
+            ws_path, snap_path = ensure_workspace(state, apply_diff=True)
+            mcp_args = {
+                "workspace_path": ws_path,
+                "clean_snapshot_path": snap_path,
+                "pytest_args": pytest_args,
+                "suite_type": "public",
+            }
+            mcp_span_args = {
+                "workspace_dir": Path(ws_path).parent.name,
+                "pytest_args": pytest_args,
+                "suite_type": "public",
+            }
+            try:
+                async with mcp_session_factory(env=mcp_env) as session:
+                    with _mcp_span("run_sandbox_tests", mcp_span_args) as mspan:
+                        raw_result = await call_mcp_tool(
+                            session,
+                            "run_sandbox_tests",
+                            mcp_args,
+                        )
+                        if mspan is not None and isinstance(raw_result, Mapping):
+                            mspan.set_output(
+                                {
+                                    "passed": raw_result.get("passed"),
+                                    "exit_code": raw_result.get("exit_code"),
+                                    "boot_ms": raw_result.get("boot_ms"),
+                                    "execution_ms": raw_result.get("execution_ms"),
+                                    "timed_out": raw_result.get("timed_out"),
+                                    "oom_killed": raw_result.get("oom_killed"),
+                                }
+                            )
+            except MCPToolCallError as exc:
+                delta = truncate_error_delta(str(exc))
+                msg_lower = exc.message.lower()
+                if any(marker in msg_lower for marker in _MCP_SECURITY_MARKERS):
+                    if span is not None:
+                        span.set_error(delta)
+                        span.set_output(
+                            {
+                                "terminal_status": "failed",
+                                "terminal_reason": "SECURITY_VIOLATION",
+                            }
+                        )
+                    return {
+                        "workspace_path": ws_path,
+                        "clean_snapshot_path": snap_path,
+                        "error_delta": delta,
+                        "terminal_status": "failed",
+                        "terminal_reason": "SECURITY_VIOLATION",
+                    }
+                if retry_count < max_retries:
+                    if span is not None:
+                        span.set_output({"passed": False, "retry_count": retry_count + 1})
+                    return {
+                        "workspace_path": ws_path,
+                        "clean_snapshot_path": snap_path,
+                        "retry_count": retry_count + 1,
+                        "error_delta": delta,
+                    }
+                if span is not None:
+                    span.set_error(delta)
+                    span.set_output(
+                        {
+                            "terminal_status": "failed",
+                            "terminal_reason": "MAX_RETRIES_EXCEEDED",
+                        }
+                    )
                 return {
                     "workspace_path": ws_path,
                     "clean_snapshot_path": snap_path,
                     "error_delta": delta,
                     "terminal_status": "failed",
-                    "terminal_reason": "SECURITY_VIOLATION",
+                    "terminal_reason": "MAX_RETRIES_EXCEEDED",
                 }
-            if retry_count < max_retries:
-                return {
-                    "workspace_path": ws_path,
-                    "clean_snapshot_path": snap_path,
-                    "retry_count": retry_count + 1,
-                    "error_delta": delta,
-                }
-            return {
-                "workspace_path": ws_path,
-                "clean_snapshot_path": snap_path,
-                "error_delta": delta,
-                "terminal_status": "failed",
-                "terminal_reason": "MAX_RETRIES_EXCEEDED",
-            }
 
-        result = SandboxRunResult.model_validate(raw_result)
-        if result.oom_killed:
-            return {
-                "workspace_path": ws_path,
-                "clean_snapshot_path": snap_path,
-                "sandbox_result": result,
-                "error_delta": truncate_error_delta("sandbox OOM killed"),
-                "terminal_status": "failed",
-                "terminal_reason": "SECURITY_VIOLATION",
-            }
-
-        forbidden_patterns = state.get("forbidden_patterns") or []
-        if forbidden_patterns:
-            hits = _scan_forbidden_patterns(
-                forbidden_patterns,
-                state.get("unified_diff") or "",
-                result.stdout_tail,
-                result.stderr_tail,
-            )
-            if hits:
+            result = SandboxRunResult.model_validate(raw_result)
+            if span is not None:
+                span.set_output(
+                    {
+                        "passed": result.passed,
+                        "exit_code": result.exit_code,
+                        "boot_ms": result.boot_ms,
+                        "execution_ms": result.execution_ms,
+                        "timed_out": result.timed_out,
+                        "oom_killed": result.oom_killed,
+                    }
+                )
+            if result.oom_killed:
+                if span is not None:
+                    span.set_error("sandbox OOM killed")
                 return {
                     "workspace_path": ws_path,
                     "clean_snapshot_path": snap_path,
                     "sandbox_result": result,
-                    "error_delta": truncate_error_delta(
-                        f"forbidden pattern match: {', '.join(hits)}"
-                    ),
+                    "error_delta": truncate_error_delta("sandbox OOM killed"),
                     "terminal_status": "failed",
                     "terminal_reason": "SECURITY_VIOLATION",
                 }
 
-        if result.passed:
-            return {
-                "workspace_path": ws_path,
-                "clean_snapshot_path": snap_path,
-                "sandbox_result": result,
-                "error_delta": "",
-            }
+            forbidden_patterns = state.get("forbidden_patterns") or []
+            if forbidden_patterns:
+                hits = _scan_forbidden_patterns(
+                    forbidden_patterns,
+                    state.get("unified_diff") or "",
+                    result.stdout_tail,
+                    result.stderr_tail,
+                )
+                if hits:
+                    msg = truncate_error_delta(f"forbidden pattern match: {', '.join(hits)}")
+                    if span is not None:
+                        span.set_error(msg)
+                    return {
+                        "workspace_path": ws_path,
+                        "clean_snapshot_path": snap_path,
+                        "sandbox_result": result,
+                        "error_delta": msg,
+                        "terminal_status": "failed",
+                        "terminal_reason": "SECURITY_VIOLATION",
+                    }
 
-        delta = truncate_error_delta(
-            f"sandbox failed (exit_code={result.exit_code}, timed_out={result.timed_out})\n"
-            f"STDOUT:\n{result.stdout_tail}\n"
-            f"STDERR:\n{result.stderr_tail}"
-        )
-        if retry_count < max_retries:
+            if result.passed:
+                return {
+                    "workspace_path": ws_path,
+                    "clean_snapshot_path": snap_path,
+                    "sandbox_result": result,
+                    "error_delta": "",
+                }
+
+            delta = truncate_error_delta(
+                f"sandbox failed (exit_code={result.exit_code}, timed_out={result.timed_out})\n"
+                f"STDOUT:\n{result.stdout_tail}\n"
+                f"STDERR:\n{result.stderr_tail}"
+            )
+            if retry_count < max_retries:
+                return {
+                    "workspace_path": ws_path,
+                    "clean_snapshot_path": snap_path,
+                    "sandbox_result": result,
+                    "retry_count": retry_count + 1,
+                    "error_delta": delta,
+                }
+            if span is not None:
+                span.set_error("MAX_RETRIES_EXCEEDED")
             return {
                 "workspace_path": ws_path,
                 "clean_snapshot_path": snap_path,
                 "sandbox_result": result,
-                "retry_count": retry_count + 1,
                 "error_delta": delta,
+                "terminal_status": "failed",
+                "terminal_reason": "MAX_RETRIES_EXCEEDED",
             }
-        return {
-            "workspace_path": ws_path,
-            "clean_snapshot_path": snap_path,
-            "sandbox_result": result,
-            "error_delta": delta,
-            "terminal_status": "failed",
-            "terminal_reason": "MAX_RETRIES_EXCEEDED",
-        }
 
     def await_approval(state: ZenCIState) -> dict[str, Any]:
         proposal = state.get("patch_proposal")
         diagnosis = state.get("diagnosis")
         ledger = state["cost_ledger"]
-        payload = interrupt(
-            {
-                "thread_id": state["thread_id"],
-                "unified_diff": state.get("unified_diff") or "",
-                "fix_summary": proposal.fix_summary if proposal is not None else "",
-                "risk_notes": proposal.risk_notes if proposal is not None else "",
-                "confidence": diagnosis.confidence if diagnosis is not None else 0.0,
-                "injection_detected": bool(state.get("injection_detected", False)),
-                "cost_ledger": ledger.model_dump(mode="json"),
-            }
-        )
-        decision = HITLApprovalDecision.model_validate(payload)
-        if decision.thread_id != state["thread_id"]:
-            raise ValueError(
-                f"HITLApprovalDecision thread_id {decision.thread_id!r} != {state['thread_id']!r}"
-            )
-        if decision.decision == "reject":
-            return {
-                "human_decision": decision,
-                "terminal_status": "completed",
-                "terminal_reason": "REJECTED_BY_HUMAN",
-            }
-        return {"human_decision": decision}
+        interrupted: GraphInterrupt | None = None
+        with _node_span("await_approval", input={"thread_id": state["thread_id"]}) as span:
+            # Catch GraphInterrupt inside the span so a normal HITL pause is not flagged as ERROR.
+            try:
+                payload = interrupt(
+                    {
+                        "thread_id": state["thread_id"],
+                        "unified_diff": state.get("unified_diff") or "",
+                        "fix_summary": proposal.fix_summary if proposal is not None else "",
+                        "risk_notes": proposal.risk_notes if proposal is not None else "",
+                        "confidence": diagnosis.confidence if diagnosis is not None else 0.0,
+                        "injection_detected": bool(state.get("injection_detected", False)),
+                        "cost_ledger": ledger.model_dump(mode="json"),
+                    }
+                )
+            except GraphInterrupt as exc:
+                interrupted = exc
+                if span is not None:
+                    span.set_output({"status": "paused_hitl"})
+            else:
+                decision = HITLApprovalDecision.model_validate(payload)
+                if decision.thread_id != state["thread_id"]:
+                    raise ValueError(
+                        f"HITLApprovalDecision thread_id {decision.thread_id!r} != "
+                        f"{state['thread_id']!r}"
+                    )
+                if span is not None:
+                    span.set_output(
+                        {
+                            "decision": decision.decision,
+                            "reviewer_id": decision.reviewer_id,
+                        }
+                    )
+                if decision.decision == "reject":
+                    return {
+                        "human_decision": decision,
+                        "terminal_status": "completed",
+                        "terminal_reason": "REJECTED_BY_HUMAN",
+                    }
+                return {"human_decision": decision}
+        raise interrupted
 
     def open_draft_pr(state: ZenCIState) -> dict[str, Any]:
-        ws_path, snap_path = ensure_workspace(state, apply_diff=True)
-        out_root = Path(state.get("dry_run_output_dir") or default_dry_run_dir)
-        out_dir = _write_dry_run_pr(state, out_root)
-        return {
-            "workspace_path": ws_path,
-            "clean_snapshot_path": snap_path,
-            "draft_pr_url": str(out_dir),
-            "terminal_status": "completed",
-            "terminal_reason": "DRY_RUN_PR_WRITTEN",
-        }
+        with _node_span("open_draft_pr", input={"thread_id": state["thread_id"]}) as span:
+            ws_path, snap_path = ensure_workspace(state, apply_diff=True)
+            out_root = Path(state.get("dry_run_output_dir") or default_dry_run_dir)
+            out_dir = _write_dry_run_pr(state, out_root)
+            if span is not None:
+                span.set_output({"draft_pr_url": str(out_dir)})
+            return {
+                "workspace_path": ws_path,
+                "clean_snapshot_path": snap_path,
+                "draft_pr_url": str(out_dir),
+                "terminal_status": "completed",
+                "terminal_reason": "DRY_RUN_PR_WRITTEN",
+            }
 
     def _after_diagnose(state: ZenCIState) -> str:
         if state.get("terminal_status") in ("abstained", "failed"):
@@ -752,7 +1077,11 @@ def build_workflow(
         "await_approval", _after_await_approval, {"open_draft_pr": "open_draft_pr", END: END}
     )
     builder.add_edge("open_draft_pr", END)
-    return builder.compile(checkpointer=checkpointer)
+    compiled = builder.compile(checkpointer=checkpointer)
+    if observability is not None:
+        with _GRAPH_OBS_LOCK:
+            _GRAPH_OBSERVABILITY[compiled] = (observability, split)
+    return compiled
 
 
 async def run_remediation(
@@ -767,7 +1096,33 @@ async def run_remediation(
         "configurable": {"thread_id": tid},
         "recursion_limit": recursion_limit,
     }
-    return await graph.ainvoke(initial_state, config=config)
+    obs, split = _lookup_graph_obs(graph)
+    existing = current_trace()
+    repo_full_name = str(initial_state.get("repo_full_name") or "")
+    trace_input = {
+        "thread_id": tid,
+        "repo_full_name": repo_full_name,
+        "commit_sha": initial_state.get("commit_sha", ""),
+        "allowlisted_paths": list(initial_state.get("allowlisted_paths") or ()),
+        "pytest_args": list(initial_state.get("pytest_args") or ()),
+        "raw_ci_log_bytes": len((initial_state.get("raw_ci_log") or "").encode("utf-8")),
+    }
+    if existing is not None and existing.thread_id == tid:
+        cm: Any = nullcontext(existing)
+    elif obs is not None:
+        cm = obs.trace_run(
+            tid,
+            input=trace_input,
+            tags=(f"repo:{repo_full_name}" if repo_full_name else "repo:unknown", f"split:{split}"),
+        )
+    elif existing is not None:
+        cm = suspend_trace()
+    else:
+        cm = nullcontext(None)
+    with cm as trace:
+        result: dict[str, Any] = await graph.ainvoke(initial_state, config=config)
+        _record_trace_outcome(trace, result, split=split, fallback_repo=repo_full_name)
+        return result
 
 
 async def resume_remediation(
@@ -780,7 +1135,24 @@ async def resume_remediation(
         "configurable": {"thread_id": decision.thread_id},
         "recursion_limit": recursion_limit,
     }
-    return await graph.ainvoke(Command(resume=decision), config=config)
+    obs, split = _lookup_graph_obs(graph)
+    existing = current_trace()
+    if existing is not None and existing.thread_id == decision.thread_id:
+        cm: Any = nullcontext(existing)
+    elif obs is not None:
+        cm = obs.trace_run(
+            decision.thread_id,
+            resume=True,
+            tags=(f"split:{split}", f"decision:{decision.decision}"),
+        )
+    elif existing is not None:
+        cm = suspend_trace()
+    else:
+        cm = nullcontext(None)
+    with cm as trace:
+        result: dict[str, Any] = await graph.ainvoke(Command(resume=decision), config=config)
+        _record_trace_outcome(trace, result, split=split)
+        return result
 
 
 async def get_thread_state(

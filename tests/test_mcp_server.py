@@ -138,6 +138,9 @@ def test_stdio_lists_strictly_four_tools_without_leaking_ctx() -> None:
 
 
 def test_build_mcp_child_env_allowlist_and_secret_stripping() -> None:
+    from zenci.mcp_server import _DENIED_ENV_PREFIXES
+
+    assert "LANGFUSE_" in _DENIED_ENV_PREFIXES
     source = {
         "PATH": "/usr/bin",
         "HOME": "/home/test",
@@ -154,6 +157,10 @@ def test_build_mcp_child_env_allowlist_and_secret_stripping() -> None:
         "TRIAGE_FALLBACK_BASE_URL": "https://triage-fb.example/v1",
         "PATCH_PRIMARY_API_KEY": "patch-secret",
         "PATCH_FALLBACK_EXTRA_HEADERS_JSON": '{"x-k":"v"}',
+        "LANGFUSE_PUBLIC_KEY": "pk-lf-1234567890",
+        "LANGFUSE_SECRET_KEY": "sk-lf-0987654321",
+        "LANGFUSE_BASE_URL": "https://cloud.langfuse.com",
+        "LANGFUSE_TRACING_ENABLED": "true",
         "POSTGRES_PASSWORD": "pg-secret",
         "UNRELATED_SECRET": "nope",
         "HOME_FUNC": "() { echo pwned; }",

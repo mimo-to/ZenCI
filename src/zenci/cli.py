@@ -19,6 +19,7 @@ import openai
 from zenci.config import Settings, load_settings
 from zenci.db import create_pool, verify_db_ready
 from zenci.llm.router import ModelRouter, TierName, validate_tier_config
+from zenci.observability import Observability
 from zenci.observability import collect_secrets as _collect_secrets
 from zenci.observability import redact_text as _redact
 from zenci.retrieval.index import OpenAIEmbedder
@@ -275,9 +276,11 @@ async def _run_task_cli(
     pool: Any | None = None
     embedder: Any | None = None
     router: Any | None = None
+    obs: Observability | None = None
     result: dict[str, Any] | None = None
     with track_rebuilt_workspaces():
         try:
+            obs = Observability.from_settings(settings)
             os.chmod(outer_tmp, 0o700)
             _init_git_workspace(loaded.repo_dir, workspace)
             capture_snapshot(workspace, snapshot_dir)
@@ -302,6 +305,8 @@ async def _run_task_cli(
                 dry_run_output_dir=settings.dry_run_output_dir,
                 retrieval_max_context_tokens=settings.retrieval_max_context_tokens,
                 retrieval_top_k=settings.retrieval_top_k,
+                observability=obs,
+                split="dev",
             )
             initial_state: dict[str, Any] = {
                 "thread_id": thread_id,
@@ -321,26 +326,41 @@ async def _run_task_cli(
             result = await run_remediation(graph, initial_state, thread_id=thread_id)
         finally:
             try:
-                if router is not None and hasattr(router, "aclose"):
-                    await router.aclose()
+                if obs is not None:
+                    obs.flush()
             finally:
                 try:
-                    if embedder is not None and hasattr(embedder, "aclose"):
-                        await embedder.aclose()
+                    if router is not None and hasattr(router, "aclose"):
+                        await router.aclose()
                 finally:
                     try:
-                        if pool is not None:
-                            await pool.close()
+                        if embedder is not None and hasattr(embedder, "aclose"):
+                            await embedder.aclose()
                     finally:
-                        _cleanup_rebuilt_workspace(result, skip_dir=outer_tmp)
-                        _remove_entry(outer_tmp)
+                        try:
+                            if pool is not None:
+                                await pool.close()
+                        finally:
+                            _cleanup_rebuilt_workspace(result, skip_dir=outer_tmp)
+                            _remove_entry(outer_tmp)
 
     assert result is not None
+    trace_url = obs.trace_url(thread_id) if obs is not None else None
     if result.get("__interrupt__"):
-        return 0, {"status": "paused_hitl", "thread_id": thread_id, "state": result}
+        return 0, {
+            "status": "paused_hitl",
+            "thread_id": thread_id,
+            "state": result,
+            "trace_url": trace_url,
+        }
     status = str(result.get("terminal_status") or "unknown")
     rc = 0 if status in ("completed", "abstained") else 1
-    return rc, {"status": status, "thread_id": thread_id, "state": result}
+    return rc, {
+        "status": status,
+        "thread_id": thread_id,
+        "state": result,
+        "trace_url": trace_url,
+    }
 
 
 async def _hitl_decision_cli(
@@ -371,9 +391,11 @@ async def _hitl_decision_cli(
         raise ValueError(f"DATABASE_URL is required for 'zenci {decision_name}'")
 
     pool = create_pool(settings.database_url, min_size=1, max_size=2)
+    obs: Observability | None = None
     result: dict[str, Any] | None = None
     with track_rebuilt_workspaces():
         try:
+            obs = Observability.from_settings(settings)
             await pool.open(wait=True, timeout=_DB_OPEN_TIMEOUT_S)
             checkpointer = AsyncPostgresSaver(pool, serde=build_checkpointer_serde())
             await checkpointer.setup()
@@ -381,6 +403,8 @@ async def _hitl_decision_cli(
                 router=None,
                 checkpointer=checkpointer,
                 dry_run_output_dir=settings.dry_run_output_dir,
+                observability=obs,
+                split="dev",
             )
             snapshot = await get_thread_state(graph, thread_id)
             tasks = getattr(snapshot, "tasks", None) or ()
@@ -394,16 +418,22 @@ async def _hitl_decision_cli(
             result = await resume_remediation(graph, decision)
         finally:
             try:
-                await pool.close()
+                if obs is not None:
+                    obs.flush()
             finally:
-                _cleanup_rebuilt_workspace(result)
+                try:
+                    await pool.close()
+                finally:
+                    _cleanup_rebuilt_workspace(result)
 
     assert result is not None
+    trace_url = obs.trace_url(thread_id) if obs is not None else None
     status = str(result.get("terminal_status") or "unknown")
     return (0 if status == "completed" else 1), {
         "decision": decision_name,
         "thread_id": thread_id,
         "state": result,
+        "trace_url": trace_url,
     }
 
 
@@ -432,6 +462,8 @@ def _print_run_output(payload: dict[str, Any], secrets: Sequence[str]) -> None:
                 lines.append(str(val["unified_diff"]).rstrip("\n"))
     else:
         lines.append(f"terminal_reason={state.get('terminal_reason')}")
+    if payload.get("trace_url"):
+        lines.append(f"trace_url={payload['trace_url']}")
     print(_redact("\n".join(lines), secrets))
 
 
@@ -444,6 +476,8 @@ def _print_decision_output(payload: dict[str, Any], secrets: Sequence[str]) -> N
     ]
     if state.get("draft_pr_url"):
         lines.append(f"draft_pr_url={state['draft_pr_url']}")
+    if payload.get("trace_url"):
+        lines.append(f"trace_url={payload['trace_url']}")
     print(_redact("\n".join(lines), secrets))
 
 

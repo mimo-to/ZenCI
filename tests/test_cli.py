@@ -620,6 +620,8 @@ def test_build_mcp_env_forwards_db_embedding_and_strips_llm_secrets(
     monkeypatch.setenv("POSTGRES_PASSWORD", "never-leak-pg-pw")
     monkeypatch.setenv("TRIAGE_PRIMARY_API_KEY", "never-leak-triage")
     monkeypatch.setenv("PATCH_PRIMARY_API_KEY", "never-leak-patch")
+    monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk-lf-never-leak")
+    monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-lf-never-leak")
     settings = Settings(
         _env_file=None,  # type: ignore[call-arg]
         database_url="postgresql://zenci:pw@127.0.0.1:5432/zenci",
@@ -635,7 +637,7 @@ def test_build_mcp_env_forwards_db_embedding_and_strips_llm_secrets(
     assert child_env["EMBEDDING_MODEL"] == "emb-m"
     assert child_env["EMBEDDING_DIM"] == "1536"
     assert "POSTGRES_PASSWORD" not in child_env
-    assert not any(k.startswith(("TRIAGE_", "PATCH_")) for k in child_env)
+    assert not any(k.startswith(("TRIAGE_", "PATCH_", "LANGFUSE_")) for k in child_env)
 
 
 def test_cli_reexports_observability_redaction_and_validates_tiers_before_db(
@@ -673,3 +675,168 @@ def test_cli_reexports_observability_redaction_and_validates_tiers_before_db(
     rc = cli.main(["run", "--task", "cli_preflight"])
     assert rc == 1
     assert "TRIAGE_PRIMARY" in capsys.readouterr().err
+
+
+def test_cli_wires_observability_flush_resume_and_redacted_trace_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import types
+
+    import langgraph.checkpoint.postgres.aio as pg_ckpt
+
+    import zenci.db as db_mod
+    import zenci.graph.workflow as workflow_mod
+    import zenci.mcp_server as mcp_mod
+
+    monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+    monkeypatch.setenv("LANGGRAPH_DEFAULT_RECURSION_LIMIT", "25")
+
+    bench_dir = tmp_path / "benchmarks"
+    _write_cli_task(bench_dir, "cli_obs_task")
+    dry_run_dir = tmp_path / "dry-run"
+    secret = "sk-lf-cli-secret-12345"
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        database_url="postgresql://zenci:pw@127.0.0.1:5432/zenci",
+        embedding_api_key="sk-emb-12345678",
+        embedding_model="emb-m",
+        triage_primary_base_url="https://llm.example.com/v1",
+        triage_primary_api_key="sk-triage-1234",
+        triage_primary_model="triage-m",
+        patch_primary_base_url="https://llm.example.com/v1",
+        patch_primary_api_key="sk-patch-5678",
+        patch_primary_model="patch-m",
+        langfuse_public_key="pk-lf-1234567890",
+        langfuse_secret_key=secret,
+        benchmarks_dir=bench_dir,
+        dry_run_output_dir=dry_run_dir,
+    )
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    flushed = 0
+
+    class _SpyObs:
+        def update(self, **_kwargs: Any) -> None:
+            return None
+
+        def start_as_current_observation(self, **kwargs: Any) -> Any:
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _cm() -> Any:
+                events.append(("child_start", kwargs))
+                yield _SpyObs()
+
+            return _cm()
+
+    class _SpyClient:
+        def start_as_current_observation(self, **kwargs: Any) -> Any:
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _cm() -> Any:
+                events.append(("root_start", kwargs))
+                yield _SpyObs()
+
+            return _cm()
+
+        def get_trace_url(self, *, trace_id: str | None = None) -> str | None:
+            return f"https://langfuse.example/trace/{trace_id}?token={secret}"
+
+        def flush(self) -> None:
+            nonlocal flushed
+            flushed += 1
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _noop_prop(**_kwargs: Any) -> Any:
+        yield
+
+    monkeypatch.setitem(
+        sys.modules,
+        "langfuse",
+        types.SimpleNamespace(Langfuse=lambda **_k: _SpyClient(), propagate_attributes=_noop_prop),
+    )
+
+    checkpointer = _FakeCheckpointer()
+    fake_pool = _FakePool()
+    fake_emb = _FakeEmbedder([[0.0] * 1536])
+
+    async def _noop_migrate(_pool: Any) -> None:
+        return None
+
+    async def _noop_index(*_a: Any, **_k: Any) -> int:
+        return 0
+
+    @asynccontextmanager
+    async def _fake_mcp_session(*_a: Any, **_k: Any) -> Any:
+        yield object()
+
+    async def _fake_call_mcp(_session: Any, name: str, _args: dict[str, Any]) -> Any:
+        if name == "retrieve_code_context":
+            return []
+        if name == "run_sandbox_tests":
+            return SandboxRunResult(
+                passed=True,
+                exit_code=0,
+                suite_type="public",
+                stdout_tail="1 passed",
+                stderr_tail="",
+                boot_ms=25,
+                execution_ms=10,
+            ).model_dump(mode="json")
+        raise AssertionError(f"unexpected tool {name}")
+
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(cli, "create_pool", lambda *_a, **_k: fake_pool)
+    monkeypatch.setattr(db_mod, "migrate", _noop_migrate)
+    monkeypatch.setattr(pg_ckpt, "AsyncPostgresSaver", lambda *_a, **_k: checkpointer)
+    monkeypatch.setattr(cli.OpenAIEmbedder, "from_settings", lambda _s: fake_emb)
+    monkeypatch.setattr(cli.ModelRouter, "from_settings", lambda _s: _FakeWorkflowRouter())
+    monkeypatch.setattr(workflow_mod, "index_repository", _noop_index)
+    monkeypatch.setattr(mcp_mod, "mcp_stdio_session", _fake_mcp_session)
+    monkeypatch.setattr(workflow_mod, "call_mcp_tool", _fake_call_mcp)
+
+    tid = str(uuid.uuid4())
+    expected_trace_id = tid.replace("-", "")
+    assert cli.main(["run", "--task", "cli_obs_task", "--thread-id", tid]) == 0
+    out_run = capsys.readouterr().out
+    assert (
+        f"trace_url=https://langfuse.example/trace/{expected_trace_id}?token=[REDACTED]" in out_run
+    )
+    assert secret not in out_run
+    assert flushed == 1
+    run_root = next(p for n, p in events if n == "root_start")
+    assert run_root["name"] == "zenci.remediation"
+
+    events.clear()
+    assert cli.main(["approve", tid, "--reviewer", "alice"]) == 0
+    out_approve = capsys.readouterr().out
+    assert (
+        f"trace_url=https://langfuse.example/trace/{expected_trace_id}?token=[REDACTED]"
+        in out_approve
+    )
+    assert secret not in out_approve
+    assert flushed == 2
+    resume_root = next(p for n, p in events if n == "root_start")
+    assert resume_root["name"] == "zenci.remediation.resume"
+    assert "input" not in resume_root
+
+    # Error path (thread not paused) still calls flush().
+    assert cli.main(["reject", str(uuid.uuid4()), "--reviewer", "bob"]) == 1
+    capsys.readouterr()
+    assert flushed == 3
+
+    # Error path in run (pool.open fails) still calls flush().
+    class _BoomPool(_FakePool):
+        async def open(self, *, wait: bool = False, timeout: float = 30.0) -> None:
+            del wait, timeout
+            raise RuntimeError("db down")
+
+    monkeypatch.setattr(cli, "create_pool", lambda *_a, **_k: _BoomPool())
+    assert cli.main(["run", "--task", "cli_obs_task"]) == 1
+    capsys.readouterr()
+    assert flushed == 4

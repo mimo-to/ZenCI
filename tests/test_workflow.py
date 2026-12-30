@@ -1270,3 +1270,452 @@ def test_track_rebuilt_workspaces_cleans_up_on_exception_and_across_threads(
         parent3 = Path(ws3).parent
         assert parent3.is_dir()
     assert not parent3.exists()
+
+
+def test_workflow_observability_8_nodes_mcp_spans_generations_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import types
+    from contextlib import contextmanager
+
+    from zenci.config import Settings
+    from zenci.graph import workflow as wf
+    from zenci.graph.state import ZenCIState
+    from zenci.observability import Observability
+
+    assert "observability" not in ZenCIState.__annotations__
+
+    client_events: list[tuple[str, dict[str, Any]]] = []
+    propagated: list[dict[str, Any]] = []
+
+    class _SpyObs:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def update(self, **kwargs: Any) -> None:
+            client_events.append((f"update:{self.name}", kwargs))
+
+        @contextmanager
+        def start_as_current_observation(self, **kwargs: Any) -> Any:
+            client_events.append(("child_start", kwargs))
+            yield _SpyObs(kwargs["name"])
+
+    class _SpyClient:
+        @contextmanager
+        def start_as_current_observation(self, **kwargs: Any) -> Any:
+            client_events.append(("root_start", kwargs))
+            yield _SpyObs(kwargs["name"])
+
+        def get_trace_url(self, *, trace_id: str | None = None) -> str | None:
+            return f"https://langfuse.example/trace/{trace_id}"
+
+        def flush(self) -> None:
+            return None
+
+    @contextmanager
+    def _spy_prop(**kwargs: Any) -> Any:
+        propagated.append(kwargs)
+        yield
+
+    monkeypatch.setitem(
+        sys.modules,
+        "langfuse",
+        types.SimpleNamespace(Langfuse=lambda **_k: _SpyClient(), propagate_attributes=_spy_prop),
+    )
+
+    secret = "triage-super-secret-token"
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        langfuse_public_key="pk-lf-1234567890",
+        langfuse_secret_key="sk-lf-0987654321",
+        triage_primary_api_key=secret,
+    )
+    obs = Observability.from_settings(settings, capture_snapshots=True)
+
+    repo_dir, sha = _make_plain_repo(tmp_path / "repo")
+    dry_run_dir = tmp_path / "dry-run"
+    (mcp_factory, fake_call), _ = _make_fake_mcp_factory()
+    monkeypatch.setattr(wf, "call_mcp_tool", fake_call)
+
+    def _diag_with_record(_msgs: list[dict[str, Any]], ledger: RunCostLedger) -> DiagnosisResult:
+        ledger.call_records.append(
+            CallRecord(
+                node="diagnose",
+                tier="triage",
+                model="m-triage",
+                base_url="https://llm.example/v1",
+                input_tokens=120,
+                output_tokens=30,
+                actual_cost_usd=0.0,
+                estimated_paid_equiv_usd=0.002,
+                latency_ms=111,
+                rate_limit_wait_ms=50,
+                fallback_used=True,
+                schema_repaired=False,
+            )
+        )
+        ledger.total_input_tokens += 120
+        ledger.total_output_tokens += 30
+        ledger.estimated_paid_equiv_usd += 0.002
+        ledger.rate_limit_wait_ms += 50
+        return _sample_diagnosis()
+
+    def _patch_with_record(_msgs: list[dict[str, Any]], ledger: RunCostLedger) -> PatchProposal:
+        ledger.call_records.append(
+            CallRecord(
+                node="generate_patch",
+                tier="patch",
+                model="m-patch",
+                base_url="https://llm.example/v1",
+                input_tokens=200,
+                output_tokens=60,
+                actual_cost_usd=0.001,
+                estimated_paid_equiv_usd=0.005,
+                latency_ms=222,
+                rate_limit_wait_ms=0,
+                fallback_used=False,
+                schema_repaired=True,
+            )
+        )
+        ledger.total_input_tokens += 200
+        ledger.total_output_tokens += 60
+        ledger.actual_cost_usd += 0.001
+        ledger.estimated_paid_equiv_usd += 0.005
+        return _sample_proposal(1)
+
+    router, _ = _make_fake_router(diagnose_fn=_diag_with_record, patch_fn=_patch_with_record)
+
+    async def _run() -> None:
+        graph = wf.build_workflow(
+            router=router,
+            checkpointer=InMemorySaver(serde=build_checkpointer_serde()),
+            mcp_session_factory=mcp_factory,
+            dry_run_output_dir=dry_run_dir,
+            observability=obs,
+            split="dev",
+        )
+        init = _base_initial_state(
+            repo_dir,
+            sha,
+            dry_run_dir,
+            raw_ci_log=f'FAILED test key={secret}\n  File "src/calc.py", line 2, in add\n',
+        )
+        tid = init["thread_id"]
+        expected_trace_id = tid.replace("-", "")
+
+        # Separate run + resume calls emit distinct root spans sharing trace_id.
+        paused = await wf.run_remediation(graph, init)
+        try:
+            assert "__interrupt__" in paused
+            run_root = next(p for n, p in client_events if n == "root_start")
+            assert run_root["name"] == "zenci.remediation"
+            assert run_root["trace_context"] == {"trace_id": expected_trace_id}
+            assert "raw_ci_log" not in run_root["input"]
+            assert run_root["input"]["raw_ci_log_bytes"] > 0
+            assert secret not in json.dumps(run_root)
+
+            run_children = [p for n, p in client_events if n == "child_start"]
+            run_names = [p["name"] for p in run_children]
+            for expected_node in (
+                "ingest_run",
+                "retrieve_context",
+                "mcp.retrieve_code_context",
+                "diagnose",
+                "llm.diagnose",
+                "generate_patch",
+                "llm.generate_patch",
+                "apply_patch",
+                "verify_sandbox",
+                "mcp.run_sandbox_tests",
+                "await_approval",
+            ):
+                assert expected_node in run_names
+
+            # Normal HITL interrupt must NOT mark await_approval as ERROR.
+            await_updates = [p for n, p in client_events if n == "update:await_approval"]
+            assert all(u.get("level") != "ERROR" for u in await_updates)
+
+            # Generations record exact token/cost/rate_limit_wait_ms metadata.
+            gens = {p["name"]: p for p in run_children if p.get("as_type") == "generation"}
+            assert gens["llm.diagnose"]["usage_details"] == {
+                "input": 120,
+                "output": 30,
+                "total": 150,
+            }
+            assert gens["llm.diagnose"]["metadata"]["rate_limit_wait_ms"] == 50
+            assert gens["llm.diagnose"]["metadata"]["fallback_used"] is True
+            assert gens["llm.generate_patch"]["metadata"]["schema_repaired"] is True
+            assert gens["llm.generate_patch"]["cost_details"] == {"total": 0.001}
+
+            client_events.clear()
+            propagated.clear()
+            done = await wf.resume_remediation(
+                graph,
+                HITLApprovalDecision(
+                    thread_id=tid,
+                    decision="approve",
+                    reviewer_id="alice",
+                    decided_at=datetime.now(UTC),
+                ),
+            )
+            assert done["terminal_reason"] == "DRY_RUN_PR_WRITTEN"
+            resume_root = next(p for n, p in client_events if n == "root_start")
+            assert resume_root["name"] == "zenci.remediation.resume"
+            assert resume_root["trace_context"] == {"trace_id": expected_trace_id}
+            assert "input" not in resume_root
+            resume_children = [p["name"] for n, p in client_events if n == "child_start"]
+            assert "await_approval" in resume_children
+            assert "open_draft_pr" in resume_children
+            assert "outcome:completed|DRY_RUN_PR_WRITTEN" in propagated[-1]["tags"]
+            assert "split:dev" in propagated[-1]["tags"]
+            assert "fallback_used:true" in propagated[-1]["tags"]
+        finally:
+            _cleanup_paths(paused.get("workspace_path"))
+
+        # Single outer trace_run snapshot captures all 8 nodes + MCP + generations.
+        init2 = _base_initial_state(repo_dir, sha, tmp_path / "dry-run-snap")
+        tid2 = init2["thread_id"]
+        with obs.trace_run(tid2, input={"thread_id": tid2}) as trace:
+            paused2 = await wf.run_remediation(graph, init2)
+            try:
+                await wf.resume_remediation(
+                    graph,
+                    HITLApprovalDecision(
+                        thread_id=tid2,
+                        decision="approve",
+                        reviewer_id="alice",
+                        decided_at=datetime.now(UTC),
+                    ),
+                )
+            finally:
+                _cleanup_paths(paused2.get("workspace_path"))
+            snap = trace.export_snapshot()
+
+        assert snap["trace_id"] == tid2.replace("-", "")
+        snap_names = [s["name"] for s in snap["spans"]]
+        for node_name in (
+            "ingest_run",
+            "retrieve_context",
+            "mcp.retrieve_code_context",
+            "diagnose",
+            "llm.diagnose",
+            "generate_patch",
+            "llm.generate_patch",
+            "apply_patch",
+            "verify_sandbox",
+            "mcp.run_sandbox_tests",
+            "await_approval",
+            "open_draft_pr",
+        ):
+            assert node_name in snap_names
+        assert secret not in json.dumps(snap)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("failing_node", "exc", "expected_reason"),
+    [
+        ("diagnose", BudgetExceededError("cap exceeded"), "BUDGET_EXCEEDED"),
+        ("diagnose", RouterError("schema failed"), "LLM_ERROR"),
+        ("generate_patch", BudgetExceededError("cap exceeded"), "BUDGET_EXCEEDED"),
+        ("generate_patch", RouterError("schema failed"), "LLM_ERROR"),
+    ],
+)
+def test_workflow_logs_partial_call_record_generation_on_router_and_budget_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_node: str,
+    exc: Exception,
+    expected_reason: str,
+) -> None:
+    from zenci.config import Settings
+    from zenci.graph import workflow as wf
+    from zenci.observability import Observability
+
+    obs = Observability.from_settings(
+        Settings(_env_file=None),  # type: ignore[call-arg]
+        capture_snapshots=True,
+    )
+    repo_dir, sha = _make_plain_repo(tmp_path / "repo")
+    dry_run_dir = tmp_path / "dry-run"
+    (mcp_factory, fake_call), _ = _make_fake_mcp_factory()
+    monkeypatch.setattr(wf, "call_mcp_tool", fake_call)
+
+    def _partial_boom(_msgs: list[dict[str, Any]], ledger: RunCostLedger) -> Any:
+        # Simulate HTTP-200 invalid-JSON call recorded before BudgetExceededError/RouterError.
+        ledger.call_records.append(
+            CallRecord(
+                node=failing_node,  # type: ignore[arg-type]
+                tier="triage" if failing_node == "diagnose" else "patch",
+                model="m-partial",
+                base_url="https://llm.example/v1",
+                input_tokens=77,
+                output_tokens=19,
+                actual_cost_usd=0.0,
+                estimated_paid_equiv_usd=0.0015,
+                latency_ms=88,
+                rate_limit_wait_ms=25,
+                fallback_used=False,
+                schema_repaired=False,
+            )
+        )
+        ledger.total_input_tokens += 77
+        ledger.total_output_tokens += 19
+        ledger.estimated_paid_equiv_usd += 0.0015
+        ledger.rate_limit_wait_ms += 25
+        raise exc
+
+    if failing_node == "diagnose":
+        router, _ = _make_fake_router(diagnose_fn=_partial_boom)
+    else:
+        router, _ = _make_fake_router(patch_fn=_partial_boom)
+
+    async def _run() -> None:
+        graph = wf.build_workflow(
+            router=router,
+            checkpointer=InMemorySaver(serde=build_checkpointer_serde()),
+            mcp_session_factory=mcp_factory,
+            dry_run_output_dir=dry_run_dir,
+            observability=obs,
+            split="dev",
+        )
+        init = _base_initial_state(repo_dir, sha, dry_run_dir)
+        with obs.trace_run(init["thread_id"]) as trace:
+            res = await wf.run_remediation(graph, init)
+            snap = trace.export_snapshot()
+        try:
+            assert res["terminal_status"] == "failed"
+            assert res["terminal_reason"] == expected_reason
+            assert res["cost_ledger"].total_input_tokens == 77
+            assert res["cost_ledger"].total_output_tokens == 19
+
+            gen = next(s for s in snap["spans"] if s["name"] == f"llm.{failing_node}")
+            assert gen["as_type"] == "generation"
+            assert gen["model"] == "m-partial"
+            assert gen["usage_details"] == {"input": 77, "output": 19, "total": 96}
+            assert gen["metadata"]["rate_limit_wait_ms"] == 25
+            assert gen["metadata"]["estimated_paid_equiv_usd"] == 0.0015
+            assert gen["metadata"]["terminal_reason"] == expected_reason
+
+            node_span = next(s for s in snap["spans"] if s["name"] == failing_node)
+            assert node_span["error"] == expected_reason
+            assert f"outcome:failed|{expected_reason}" in snap["tags"]
+        finally:
+            _cleanup_paths(res.get("workspace_path"))
+
+    asyncio.run(_run())
+
+
+def test_workflow_observability_isolation_reject_abstain_and_mcp_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zenci.config import Settings
+    from zenci.graph import workflow as wf
+    from zenci.observability import Observability
+
+    secret = "sk-lf-mcp-secret-12345"
+    obs = Observability.from_settings(
+        Settings(_env_file=None, langfuse_secret_key=secret),  # type: ignore[call-arg]
+        capture_snapshots=True,
+    )
+    repo_dir, sha = _make_plain_repo(tmp_path / "repo")
+    dry_run_dir = tmp_path / "dry-run"
+    (mcp_factory, fake_call), _ = _make_fake_mcp_factory()
+    monkeypatch.setattr(wf, "call_mcp_tool", fake_call)
+    router, _ = _make_fake_router()
+
+    async def _run() -> None:
+        # 1. Cross-thread isolation: graph with observability=None never leaks into tid_a's trace.
+        untraced_graph = wf.build_workflow(
+            router=router,
+            checkpointer=InMemorySaver(serde=build_checkpointer_serde()),
+            mcp_session_factory=mcp_factory,
+            dry_run_output_dir=dry_run_dir,
+            observability=None,
+        )
+        tid_a = _sample_thread_id()
+        init_b = _base_initial_state(repo_dir, sha, dry_run_dir)
+        with obs.trace_run(tid_a) as trace_a:
+            paused_b = await wf.run_remediation(untraced_graph, init_b)
+            snap_a = trace_a.export_snapshot()
+        _cleanup_paths(paused_b.get("workspace_path"))
+        assert snap_a["spans"] == []
+
+        # 2. Resume reject sets REJECTED_BY_HUMAN and omits open_draft_pr span.
+        traced_graph = wf.build_workflow(
+            router=router,
+            checkpointer=InMemorySaver(serde=build_checkpointer_serde()),
+            mcp_session_factory=mcp_factory,
+            dry_run_output_dir=dry_run_dir,
+            observability=obs,
+            split="dev",
+        )
+        init_r = _base_initial_state(repo_dir, sha, dry_run_dir)
+        paused_r = await wf.run_remediation(traced_graph, init_r)
+        try:
+            with obs.trace_run(init_r["thread_id"], resume=True) as trace_r:
+                done_r = await wf.resume_remediation(
+                    traced_graph,
+                    HITLApprovalDecision(
+                        thread_id=init_r["thread_id"],
+                        decision="reject",
+                        reviewer_id="bob",
+                        decided_at=datetime.now(UTC),
+                    ),
+                )
+                snap_r = trace_r.export_snapshot()
+            assert done_r["terminal_reason"] == "REJECTED_BY_HUMAN"
+            assert "outcome:completed|REJECTED_BY_HUMAN" in snap_r["tags"]
+            assert "open_draft_pr" not in [s["name"] for s in snap_r["spans"]]
+        finally:
+            _cleanup_paths(paused_r.get("workspace_path"))
+
+        # 3. Abstention sets outcome:abstained|ABSTAINED.
+        abstain_router, _ = _make_fake_router(
+            diagnose_fn=lambda _m, _l: _sample_diagnosis(
+                should_abstain=True, abstain_reason="ambiguous", confidence=0.4
+            )
+        )
+        abstain_graph = wf.build_workflow(
+            router=abstain_router,
+            checkpointer=InMemorySaver(serde=build_checkpointer_serde()),
+            mcp_session_factory=mcp_factory,
+            dry_run_output_dir=dry_run_dir,
+            observability=obs,
+        )
+        init_abs = _base_initial_state(repo_dir, sha, dry_run_dir)
+        with obs.trace_run(init_abs["thread_id"]) as trace_abs:
+            res_abs = await wf.run_remediation(abstain_graph, init_abs)
+            snap_abs = trace_abs.export_snapshot()
+        _cleanup_paths(res_abs.get("workspace_path"))
+        assert "outcome:abstained|ABSTAINED" in snap_abs["tags"]
+
+        # 4. MCPToolCallError marks mcp.run_sandbox_tests child span as redacted ERROR.
+        async def _boom_mcp(_session: Any, name: str, _args: dict[str, Any] | None = None) -> Any:
+            if name == "retrieve_code_context":
+                return []
+            raise MCPToolCallError(name, f"disallowed symlink leak={secret}")
+
+        monkeypatch.setattr(wf, "call_mcp_tool", _boom_mcp)
+        err_graph = wf.build_workflow(
+            router=router,
+            checkpointer=InMemorySaver(serde=build_checkpointer_serde()),
+            mcp_session_factory=mcp_factory,
+            dry_run_output_dir=dry_run_dir,
+            observability=obs,
+        )
+        init_err = _base_initial_state(repo_dir, sha, dry_run_dir)
+        with obs.trace_run(init_err["thread_id"]) as trace_err:
+            res_err = await wf.run_remediation(err_graph, init_err)
+            snap_err = trace_err.export_snapshot()
+        _cleanup_paths(res_err.get("workspace_path"))
+        mcp_span = next(s for s in snap_err["spans"] if s["name"] == "mcp.run_sandbox_tests")
+        assert mcp_span["error"] is not None
+        assert secret not in mcp_span["error"]
+        assert "[REDACTED]" in mcp_span["error"]
+        assert "workspace_path" not in (mcp_span["input"] or {})
+        assert "clean_snapshot_path" not in (mcp_span["input"] or {})
+
+    asyncio.run(_run())

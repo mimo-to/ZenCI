@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 import copy
 import json
 import re
@@ -24,6 +25,24 @@ _MIN_HEADER_SECRET_LEN = 4
 _ATTR_MAX_LEN = 198
 _JSON_ATTR_MAX_LEN = 200
 _MAX_SNAPSHOT_SPANS = 256
+_CURRENT_TRACE: contextvars.ContextVar[RunTrace | None] = contextvars.ContextVar(
+    "_zenci_current_trace", default=None
+)
+
+
+def current_trace() -> RunTrace | None:
+    return _CURRENT_TRACE.get()
+
+
+@contextmanager
+def suspend_trace() -> Iterator[None]:
+    token = _CURRENT_TRACE.set(None)
+    try:
+        yield
+    finally:
+        _CURRENT_TRACE.reset(token)
+
+
 _ENDPOINT_PREFIXES = (
     "embedding",
     "triage_primary",
@@ -597,12 +616,14 @@ class Observability:
             warn=self._warn,
         )
         root_handle = SpanHandle(root_span, snapshot, self._secrets, self._warn)
+        token = _CURRENT_TRACE.set(trace)
         try:
             yield trace
         except BaseException as exc:
             root_handle.set_error(exc)
             raise
         finally:
+            _CURRENT_TRACE.reset(token)
             _safe_exit(prop_cm, prop_entered, self._warn, "exit_propagate")
             _safe_exit(root_cm, root_entered, self._warn, "exit_root_span")
 

@@ -416,3 +416,19 @@ def test_observability_clamps_escaped_metadata_and_truncates_snapshot_spans() ->
     assert len(json.dumps(snap["metadata"]["quoted"])) <= 200
     assert len(snap["spans"]) == _MAX_SNAPSHOT_SPANS
     assert snap["spans_truncated"] is True
+
+
+def test_current_trace_resets_after_exception_and_suspend_trace() -> None:
+    from zenci.observability import Observability, current_trace, suspend_trace
+
+    obs = Observability.from_settings(_settings())
+    assert current_trace() is None
+    tid = str(uuid.uuid4())
+    with pytest.raises(RuntimeError, match="boom"):
+        with obs.trace_run(tid) as trace:
+            assert current_trace() is trace
+            with suspend_trace():
+                assert current_trace() is None
+            assert current_trace() is trace
+            raise RuntimeError("boom")
+    assert current_trace() is None
