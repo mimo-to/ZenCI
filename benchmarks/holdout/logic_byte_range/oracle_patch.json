@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/httpfmt/ranges.py",
+      "search_block": "        if not raw_start:\n            suffix = int(raw_end)\n            if suffix == 0:\n                continue\n            resolved.append((total_size - suffix, total_size))\n        elif not raw_end:\n            start = int(raw_start)\n            if start >= total_size:\n                continue\n            resolved.append((start, total_size - 1))\n        else:\n            start = int(raw_start)\n            end = int(raw_end)\n            if start > end:\n                raise ValueError(f\"inverted byte range: {part!r}\")\n            if start >= total_size:\n                continue\n            resolved.append((start, end))",
+      "replace_block": "        if not raw_start:\n            suffix = int(raw_end)\n            if suffix == 0 or total_size == 0:\n                continue\n            resolved.append((max(0, total_size - suffix), total_size - 1))\n        elif not raw_end:\n            start = int(raw_start)\n            if start >= total_size:\n                continue\n            resolved.append((start, total_size - 1))\n        else:\n            start = int(raw_start)\n            end = int(raw_end)\n            if start > end:\n                raise ValueError(f\"inverted byte range: {part!r}\")\n            if start >= total_size:\n                continue\n            resolved.append((start, min(end, total_size - 1)))",
+      "rationale": "Fix inclusive suffix upper bound, clamp oversized suffix and closed ends, and reject empty resources."
+    }
+  ],
+  "fix_summary": "Enforce inclusive RFC 9110 byte bounds, clamp suffix/closed endpoints to resource size, and handle zero-length resources as unsatisfiable.",
+  "risk_notes": "Preserves header order and raises UnsatisfiableRangeError when no satisfiable ranges remain.",
+  "attempt_number": 1
+}

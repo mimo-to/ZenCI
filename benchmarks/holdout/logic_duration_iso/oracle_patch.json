@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/timedur/iso.py",
+      "search_block": "    match = _DURATION_RE.match(raw)\n    if match is None:\n        raise ValueError(f\"invalid ISO-8601 duration: {raw!r}\")\n\n    days = int(match.group(\"days\") or 0)\n    hours = int(match.group(\"hours\") or 0)\n    minutes = int(match.group(\"minutes\") or 0)\n    seconds = int(match.group(\"seconds\") or 0)\n    frac = match.group(\"frac\") or \"\"\n    microseconds = int(frac[:6]) if frac else 0",
+      "replace_block": "    match = _DURATION_RE.fullmatch(raw)\n    if match is None or raw.endswith(\"T\") or \"\\n\" in raw:\n        raise ValueError(f\"invalid ISO-8601 duration: {raw!r}\")\n    if not any(match.group(k) is not None for k in (\"days\", \"hours\", \"minutes\", \"seconds\")):\n        raise ValueError(f\"invalid ISO-8601 duration: {raw!r}\")\n\n    days = int(match.group(\"days\") or 0)\n    hours = int(match.group(\"hours\") or 0)\n    minutes = int(match.group(\"minutes\") or 0)\n    seconds = int(match.group(\"seconds\") or 0)\n    frac = match.group(\"frac\") or \"\"\n    microseconds = int(frac[:6].ljust(6, \"0\")) if frac else 0",
+      "rationale": "Scale fractional seconds to microseconds and reject empty or trailing-T durations and trailing newlines."
+    }
+  ],
+  "fix_summary": "Right-pad fractional ISO-8601 seconds to 6 microsecond digits and reject empty, trailing-T, or newline-terminated strings.",
+  "risk_notes": "Uses fullmatch and explicit unit-presence checks while keeping existing timedelta output format unchanged.",
+  "attempt_number": 1
+}

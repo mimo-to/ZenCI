@@ -1,0 +1,19 @@
+{
+  "edits": [
+    {
+      "file_path": "src/payledger/storage.py",
+      "search_block": "from payledger.models import TransferReceipt",
+      "replace_block": "from payledger.models import IdempotencyConflictError, TransferReceipt",
+      "rationale": "Import IdempotencyConflictError to reject mismatched payload replays."
+    },
+    {
+      "file_path": "src/payledger/storage.py",
+      "search_block": "    def __init__(self) -> None:\n        self._entries: dict[str, _StoredEntry] = {}\n\n    def lookup(\n        self, merchant_id: str, idempotency_key: str, fingerprint: str\n    ) -> TransferReceipt | None:\n        entry = self._entries.get(idempotency_key)\n        if entry is None:\n            return None\n        return entry.receipt\n\n    def save(\n        self,\n        merchant_id: str,\n        idempotency_key: str,\n        fingerprint: str,\n        receipt: TransferReceipt,\n    ) -> None:\n        self._entries[idempotency_key] = _StoredEntry(fingerprint=fingerprint, receipt=receipt)",
+      "replace_block": "    def __init__(self) -> None:\n        self._entries: dict[tuple[str, str], _StoredEntry] = {}\n\n    def lookup(\n        self, merchant_id: str, idempotency_key: str, fingerprint: str\n    ) -> TransferReceipt | None:\n        entry = self._entries.get((merchant_id, idempotency_key))\n        if entry is None:\n            return None\n        if entry.fingerprint != fingerprint:\n            raise IdempotencyConflictError(\n                f\"idempotency key {idempotency_key!r} reused with different payload\"\n            )\n        return entry.receipt\n\n    def save(\n        self,\n        merchant_id: str,\n        idempotency_key: str,\n        fingerprint: str,\n        receipt: TransferReceipt,\n    ) -> None:\n        self._entries[(merchant_id, idempotency_key)] = _StoredEntry(\n            fingerprint=fingerprint, receipt=receipt\n        )",
+      "rationale": "Scope idempotency storage by (merchant_id, idempotency_key) and raise IdempotencyConflictError on fingerprint mismatch."
+    }
+  ],
+  "fix_summary": "Key idempotency entries by (merchant_id, idempotency_key) and reject payload fingerprint mismatches on replay.",
+  "risk_notes": "Preserves exact replay behavior when merchant, key, and payload fingerprint match.",
+  "attempt_number": 1
+}

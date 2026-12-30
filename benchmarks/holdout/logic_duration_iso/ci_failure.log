@@ -1,0 +1,14 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_______________ test_parse_fractional_seconds_pads_microseconds ________________
+
+    def test_parse_fractional_seconds_pads_microseconds() -> None:
+>       assert parse_iso_duration("PT0.5S") == timedelta(milliseconds=500)
+E       AssertionError: assert datetime.timedelta(microseconds=5) == datetime.timedelta(microseconds=500000)
+E        +  where datetime.timedelta(microseconds=5) = parse_iso_duration('PT0.5S')
+E        +  and   datetime.timedelta(microseconds=500000) = timedelta(milliseconds=500)
+
+tests/public/test_iso.py:11: AssertionError
+=========================== short test summary info ============================
+FAILED tests/public/test_iso.py::test_parse_fractional_seconds_pads_microseconds
+1 failed, 1 passed in 0.03s

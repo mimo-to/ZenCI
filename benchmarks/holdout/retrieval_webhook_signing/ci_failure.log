@@ -1,0 +1,37 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+____________ test_accepts_previous_key_during_rotation_grace_window ____________
+
+    def test_accepts_previous_key_during_rotation_grace_window() -> None:
+        body = b'{"event":"refunded"}'
+        old_key = SigningKey(key_id="k1", secret="old-secret", not_before=100, expires_at=500)
+        new_key = SigningKey(key_id="k2", secret="new-secret", not_before=200, expires_at=None)
+        verifier = WebhookVerifier([old_key, new_key])
+>       verifier.verify(body, _sign("old-secret", 300, body), now=300)
+
+tests/public/test_verifier.py:29: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <hookvault.verifier.WebhookVerifier object at 0x7f98a1ccdd10>
+raw_body = b'{"event":"refunded"}'
+header = 't=300,v1=a9fb39d04f189d8fcbafffb1ca34bfdea62995d3a3e1cda2610cc4c02600742a'
+now = 300
+
+    def verify(self, raw_body: bytes, header: str, *, now: int) -> None:
+        timestamp, provided = parse_signature_header(header)
+        if abs(now - timestamp) > self._max_skew_s:
+            raise SignatureVerificationError("webhook timestamp outside tolerance window")
+        secrets = get_candidate_secrets(self._keys, now)
+        if not secrets:
+            raise SignatureVerificationError("no active signing keys")
+        for secret in secrets:
+            expected = compute_signature(secret, timestamp, raw_body)
+            if any(digests_match(expected, sig) for sig in provided):
+                return
+>       raise SignatureVerificationError("no matching signature")
+E       hookvault.models.SignatureVerificationError: no matching signature
+
+src/hookvault/verifier.py:29: SignatureVerificationError
+=========================== short test summary info ============================
+FAILED tests/public/test_verifier.py::test_accepts_previous_key_during_rotation_grace_window
+1 failed, 1 passed in 0.04s

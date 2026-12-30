@@ -1,0 +1,16 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+______________________ test_bonus_half_up_rounding_policy ______________________
+
+    def test_bonus_half_up_rounding_policy() -> None:
+>       assert compute_bonus(Decimal("100.05"), Decimal("0.10")) == Decimal("10.01")
+E       AssertionError: assert Decimal('10.00') == Decimal('10.01')
+E        +  where Decimal('10.00') = compute_bonus(Decimal('100.05'), Decimal('0.10'))
+E        +    where Decimal('100.05') = Decimal('100.05')
+E        +    and   Decimal('0.10') = Decimal('0.10')
+E        +  and   Decimal('10.01') = Decimal('10.01')
+
+tests/public/test_bonus.py:11: AssertionError
+=========================== short test summary info ============================
+FAILED tests/public/test_bonus.py::test_bonus_half_up_rounding_policy - Asser...
+1 failed, 1 passed in 0.03s

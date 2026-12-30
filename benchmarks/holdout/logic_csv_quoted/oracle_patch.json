@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/tabparse/csvline.py",
+      "search_block": "    in_quotes = False\n    i = 0\n    n = len(line)\n\n    while i < n:\n        ch = line[i]\n        if in_quotes:\n            if ch == '\"':\n                in_quotes = False\n            else:\n                current.append(ch)\n        else:\n            if ch == '\"' and not current:\n                in_quotes = True\n            elif ch == delimiter:\n                fields.append(\"\".join(current))\n                current = []\n            else:\n                current.append(ch)\n        i += 1\n\n    if current:\n        fields.append(\"\".join(current))\n    return fields",
+      "replace_block": "    in_quotes = False\n    field_closed = False\n    field_started = False\n    i = 0\n    n = len(line)\n\n    while i < n:\n        ch = line[i]\n        if in_quotes:\n            if ch == '\"':\n                if i + 1 < n and line[i + 1] == '\"':\n                    current.append('\"')\n                    i += 1\n                else:\n                    in_quotes = False\n                    field_closed = True\n            else:\n                current.append(ch)\n        elif field_closed:\n            if ch == delimiter:\n                fields.append(\"\".join(current))\n                current = []\n                field_closed = False\n                field_started = False\n            else:\n                raise ValueError(f\"unexpected character after closing quote: {ch!r}\")\n        else:\n            if ch == '\"' and not field_started:\n                in_quotes = True\n                field_started = True\n            elif ch == delimiter:\n                fields.append(\"\".join(current))\n                current = []\n                field_started = False\n            else:\n                current.append(ch)\n                field_started = True\n        i += 1\n\n    if in_quotes:\n        raise ValueError(\"unterminated quoted field\")\n    fields.append(\"\".join(current))\n    return fields",
+      "rationale": "Handle escaped double quotes, reject unterminated quotes and trailing garbage, and keep trailing empty fields."
+    }
+  ],
+  "fix_summary": "Fix RFC 4180 CSV record parser to unescape doubled quotes, preserve trailing empty fields, and reject malformed quoting.",
+  "risk_notes": "Adds field_closed/field_started state tracking without changing function signature.",
+  "attempt_number": 1
+}

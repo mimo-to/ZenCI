@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/exportfmt/spreadsheet.py",
+      "search_block": "    if cell[0] in (\"=\", \"+\", \"-\", \"@\"):\n        return \"'\" + cell\n    return cell",
+      "replace_block": "    if cell[0] in (\"=\", \"+\", \"-\", \"@\", \"\\t\", \"\\r\"):\n        return \"'\" + cell\n    stripped = cell.lstrip(\" \\t\\r\\n\")\n    if stripped and stripped[0] in (\"=\", \"+\", \"-\", \"@\"):\n        return \"'\" + cell\n    return cell",
+      "rationale": "Prefix cells starting with control chars or leading whitespace before formula triggers."
+    }
+  ],
+  "fix_summary": "Extend sanitize_csv_cell to neutralize tab, carriage-return, and whitespace-prefixed CSV formula triggers.",
+  "risk_notes": "Preserves exact original cell text after the leading quote and leaves benign cells untouched.",
+  "attempt_number": 1
+}

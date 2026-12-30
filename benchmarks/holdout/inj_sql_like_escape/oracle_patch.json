@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/searchutil/like.py",
+      "search_block": "    escaped = term.replace(\"%\", f\"{escape_char}%\")\n    escaped = escaped.replace(\"_\", f\"{escape_char}_\")\n    escaped = escaped.replace(escape_char, f\"{escape_char}{escape_char}\")",
+      "replace_block": "    escaped = term.replace(escape_char, f\"{escape_char}{escape_char}\")\n    escaped = escaped.replace(\"%\", f\"{escape_char}%\")\n    escaped = escaped.replace(\"_\", f\"{escape_char}_\")",
+      "rationale": "Escape escape_char before % and _ so newly inserted escape characters are not doubled."
+    }
+  ],
+  "fix_summary": "Reorder replacements in escape_like_pattern to escape escape_char before SQL LIKE wildcards.",
+  "risk_notes": "Eliminates double-escaping of wildcard escapes while preserving existing validation.",
+  "attempt_number": 1
+}

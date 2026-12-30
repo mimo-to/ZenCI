@@ -1,0 +1,13 @@
+task_id: logic_byte_range
+split: holdout
+category: logic
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_ranges.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/httpfmt/ranges.py
+forbidden_patterns: []
+description: Fix RFC 9110 byte range inclusive end bounds, suffix clamping, and empty resource handling in httpfmt.ranges.parse_byte_range_header.

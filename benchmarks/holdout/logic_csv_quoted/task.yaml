@@ -1,0 +1,13 @@
+task_id: logic_csv_quoted
+split: holdout
+category: logic
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_csvline.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/tabparse/csvline.py
+forbidden_patterns: []
+description: Handle doubled-quote escapes, trailing delimiters, and unterminated or trailing-garbage quoted fields in tabparse.csvline.parse_csv_record.

@@ -1,0 +1,13 @@
+task_id: retrieval_webhook_signing
+split: holdout
+category: retrieval
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_verifier.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/hookvault/rotation.py
+forbidden_patterns: []
+description: Select active non-revoked signing keys inside the half-open [not_before, expires_at) validity window in hookvault.rotation.

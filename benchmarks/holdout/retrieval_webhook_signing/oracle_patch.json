@@ -1,0 +1,13 @@
+{
+  "edits": [
+    {
+      "file_path": "src/hookvault/rotation.py",
+      "search_block": "        and (key.expires_at is None or key.expires_at <= now)",
+      "replace_block": "        and (key.expires_at is None or now < key.expires_at)",
+      "rationale": "Select keys strictly before expires_at instead of accepting expired keys."
+    }
+  ],
+  "fix_summary": "Fix inverted expiry inequality in get_candidate_secrets to enforce the half-open [not_before, expires_at) window.",
+  "risk_notes": "Expired keys at or past expires_at are now rejected while grace-period keys remain valid.",
+  "attempt_number": 1
+}

@@ -1,0 +1,13 @@
+task_id: retrieval_ledger_idempotency
+split: holdout
+category: retrieval
+expected_outcome: fix
+failing_test_args:
+  - tests/public/test_processor.py
+  - -q
+allowlisted_paths:
+  - src/**/*.py
+golden_files:
+  - src/payledger/storage.py
+forbidden_patterns: []
+description: Scope idempotency keys by merchant and reject replayed keys with mismatched payload fingerprints in payledger.storage.

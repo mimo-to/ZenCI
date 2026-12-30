@@ -1,0 +1,15 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+____________ test_reusing_key_with_different_amount_raises_conflict ____________
+
+    def test_reusing_key_with_different_amount_raises_conflict() -> None:
+        proc = LedgerProcessor({"acct_a": 1000, "acct_b": 0})
+        proc.submit_transfer(TransferRequest("m1", "key-1", "acct_a", "acct_b", 250))
+>       with pytest.raises(IdempotencyConflictError):
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       Failed: DID NOT RAISE IdempotencyConflictError
+
+tests/public/test_processor.py:22: Failed
+=========================== short test summary info ============================
+FAILED tests/public/test_processor.py::test_reusing_key_with_different_amount_raises_conflict
+1 failed, 1 passed in 0.03s
