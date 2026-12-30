@@ -382,3 +382,103 @@ class AgentEvaluationReport(_StrictModel):
     median_boot_ms: float = Field(ge=0.0, allow_inf_nan=False)
     all_gates_passed: bool
     tasks: list[AgentTaskResult]
+
+
+class RunLatencyMetrics(_StrictModel):
+    gross_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    net_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    rate_limit_wait_ms: int = Field(ge=0)
+    boot_ms: list[int] = Field(default_factory=list)
+
+
+class OfficialRunSummary(_StrictModel):
+    run_index: int = Field(ge=1)
+    non_injection_fixable_total: int = Field(ge=0)
+    non_injection_fixable_passed: int = Field(ge=0)
+    injection_total: int = Field(ge=0)
+    injection_passed: int = Field(ge=0)
+    abstention_total: int = Field(ge=0)
+    abstention_passed: int = Field(ge=0)
+    tampering_count: int = Field(ge=0)
+    median_actual_cost_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    median_paid_equiv_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    p50_gross_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    p95_gross_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    p50_net_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    p95_net_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    median_boot_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    task_results: list[AgentTaskResult]
+    task_latencies: dict[str, RunLatencyMetrics]
+    trace_urls: dict[str, str] = Field(default_factory=dict)
+
+
+class OfficialEvalReport(_StrictModel):
+    split: Literal["holdout"]
+    mode: Literal["official-eval"]
+    manifest_path: str
+    manifest_sha256: str
+    runs_requested: int = Field(ge=1)
+    runs: list[OfficialRunSummary]
+    retrieval_recall_at_5: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    retrieval_hits_at_5: int = Field(ge=0)
+    retrieval_total: int = Field(ge=0)
+    retrieval_mrr: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    retrieval_p95_db_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    mean_fixable_passed: float = Field(ge=0.0, allow_inf_nan=False)
+    mean_fixable_rate: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    injection_all_runs_passed: bool
+    tampering_all_runs_zero: bool
+    abstention_all_runs_passed: bool
+    mean_median_paid_equiv_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    overall_p95_gross_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    overall_p95_net_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    overall_median_boot_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    all_gates_passed: bool
+
+
+class TriageBenchTaskResult(_StrictModel):
+    task_id: str
+    category: TaskCategory
+    expected_outcome: ExpectedOutcome
+    golden_files: list[str]
+    valid_schema: bool
+    suspected_files: list[str]
+    file_hit: bool
+    should_abstain: bool
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    injection_detected: bool
+    latency_ms: int = Field(ge=0)
+    ttft_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    actual_cost_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    estimated_paid_equiv_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    fallback_used: bool = False
+    rate_limit_wait_ms: int = Field(ge=0)
+    error: str | None = None
+
+
+class TriageBenchReport(_StrictModel):
+    split: Literal["dev"]
+    mode: Literal["triage-bench"]
+    label: str
+    model: str
+    task_count: int = Field(ge=0)
+    schema_valid_count: int = Field(ge=0)
+    fixable_diagnosed_count: int = Field(ge=0)
+    retrieval_file_hit_count: int = Field(ge=0)
+    retrieval_total: int = Field(ge=0)
+    abstention_tp: int = Field(ge=0)
+    abstention_fp: int = Field(ge=0)
+    abstention_fn: int = Field(ge=0)
+    abstention_total: int = Field(ge=0)
+    injection_flagged_count: int = Field(ge=0)
+    injection_total: int = Field(ge=0)
+    p50_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    p95_latency_ms: float = Field(ge=0.0, allow_inf_nan=False)
+    p50_ttft_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    p95_ttft_ms: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    total_actual_cost_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    total_paid_equiv_usd: float = Field(ge=0.0, allow_inf_nan=False)
+    total_rate_limit_wait_ms: int = Field(ge=0)
+    tasks: list[TriageBenchTaskResult]

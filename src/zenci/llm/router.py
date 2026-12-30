@@ -260,6 +260,31 @@ def _parse_endpoint_spec(
     )
 
 
+def _parse_tier_specs(
+    settings: Settings,
+    tier: TierName,
+    *,
+    require_primary: bool = False,
+) -> tuple[_EndpointSpec | None, _EndpointSpec | None]:
+    prefix = tier.upper()
+    timeout_s = settings.triage_timeout_s if tier == "triage" else settings.patch_timeout_s
+    primary_spec = _parse_endpoint_spec(settings, f"{prefix}_PRIMARY", timeout_s=timeout_s)
+    fallback_spec = _parse_endpoint_spec(settings, f"{prefix}_FALLBACK", timeout_s=timeout_s)
+    if fallback_spec is not None and primary_spec is None:
+        raise ValueError(f"{prefix}_FALLBACK cannot be configured without {prefix}_PRIMARY")
+    if require_primary and primary_spec is None:
+        raise ValueError(f"{prefix}_PRIMARY is required (base_url, api_key, and model)")
+    return primary_spec, fallback_spec
+
+
+def validate_tier_config(
+    settings: Settings,
+    tiers: Sequence[TierName] = ("triage", "patch"),
+) -> None:
+    for tier in tiers:
+        _parse_tier_specs(settings, tier, require_primary=True)
+
+
 def _instantiate_endpoint(
     spec: _EndpointSpec | None,
     *,
@@ -311,23 +336,8 @@ class ModelRouter:
         now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
         jitter_fn: Callable[[], float] = lambda: random.uniform(0.0, _MAX_JITTER_S),
     ) -> Self:
-        triage_primary_spec = _parse_endpoint_spec(
-            settings, "TRIAGE_PRIMARY", timeout_s=settings.triage_timeout_s
-        )
-        triage_fallback_spec = _parse_endpoint_spec(
-            settings, "TRIAGE_FALLBACK", timeout_s=settings.triage_timeout_s
-        )
-        if triage_fallback_spec is not None and triage_primary_spec is None:
-            raise ValueError("TRIAGE_FALLBACK cannot be configured without TRIAGE_PRIMARY")
-
-        patch_primary_spec = _parse_endpoint_spec(
-            settings, "PATCH_PRIMARY", timeout_s=settings.patch_timeout_s
-        )
-        patch_fallback_spec = _parse_endpoint_spec(
-            settings, "PATCH_FALLBACK", timeout_s=settings.patch_timeout_s
-        )
-        if patch_fallback_spec is not None and patch_primary_spec is None:
-            raise ValueError("PATCH_FALLBACK cannot be configured without PATCH_PRIMARY")
+        triage_primary_spec, triage_fallback_spec = _parse_tier_specs(settings, "triage")
+        patch_primary_spec, patch_fallback_spec = _parse_tier_specs(settings, "patch")
 
         triage_primary = _instantiate_endpoint(triage_primary_spec, client_factory=client_factory)
         triage_fallback = _instantiate_endpoint(triage_fallback_spec, client_factory=client_factory)

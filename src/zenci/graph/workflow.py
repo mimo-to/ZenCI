@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +112,44 @@ def _is_intact_dir(raw_path: str | None) -> bool:
     return not p.is_symlink() and p.is_dir()
 
 
+class _WorkspaceTracker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._dirs: set[Path] = set()
+
+    def add(self, outer_dir: Path) -> None:
+        with self._lock:
+            self._dirs.add(outer_dir)
+
+    def drain(self) -> list[Path]:
+        with self._lock:
+            dirs = list(self._dirs)
+            self._dirs.clear()
+            return dirs
+
+
+_ACTIVE_TRACKER: contextvars.ContextVar[_WorkspaceTracker | None] = contextvars.ContextVar(
+    "_zenci_active_workspace_tracker", default=None
+)
+
+
+@contextmanager
+def track_rebuilt_workspaces() -> Iterator[None]:
+    tracker = _WorkspaceTracker()
+    token = _ACTIVE_TRACKER.set(tracker)
+    try:
+        yield
+    finally:
+        _ACTIVE_TRACKER.reset(token)
+        for outer_dir in tracker.drain():
+            if outer_dir.name.startswith("zenci-") and not outer_dir.is_symlink():
+                try:
+                    if outer_dir.exists():
+                        _remove_entry(outer_dir)
+                except OSError:
+                    _logger.warning("Failed to remove rebuilt workspace dir %s", outer_dir)
+
+
 def ensure_workspace(state: Mapping[str, Any], *, apply_diff: bool = False) -> tuple[str, str]:
     ws_raw = state.get("workspace_path") or ""
     snap_raw = state.get("clean_snapshot_path") or ""
@@ -156,6 +196,9 @@ def ensure_workspace(state: Mapping[str, Any], *, apply_diff: bool = False) -> t
                 env,
                 input_text=unified_diff,
             )
+        tracker = _ACTIVE_TRACKER.get()
+        if tracker is not None:
+            tracker.add(outer_tmp)
         return str(ws), str(snap)
     except BaseException:
         _remove_entry(outer_tmp)

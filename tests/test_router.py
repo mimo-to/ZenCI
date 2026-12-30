@@ -679,3 +679,34 @@ def test_patch_tier_config_preseeded_ledger_and_aclose() -> None:
 
     asyncio.run(router.aclose())
     assert all(c.closed for c in clients.values())
+
+
+def test_validate_tier_config_checks_required_primaries_and_partials() -> None:
+    from zenci.llm import validate_tier_config
+
+    validate_tier_config(_settings())
+    validate_tier_config(_settings(patch_primary_base_url=None), tiers=("triage",))
+
+    with pytest.raises(ValueError, match="TRIAGE_PRIMARY"):
+        validate_tier_config(Settings(_env_file=None))  # type: ignore[call-arg]
+
+    with pytest.raises(ValueError, match="PATCH_PRIMARY"):
+        validate_tier_config(_settings(patch_primary_model=None))
+
+    with pytest.raises(ValueError, match="TRIAGE_FALLBACK"):
+        validate_tier_config(_settings(triage_fallback_model="orphan-fb"))
+
+    with pytest.raises(ValueError, match="PATCH_FALLBACK"):
+        validate_tier_config(_settings(patch_fallback_api_key="sk-orphan"))
+
+    with pytest.raises(ValueError, match="TRIAGE_PRIMARY"):
+        validate_tier_config(
+            _settings(
+                triage_primary_base_url=None,
+                triage_primary_api_key=None,
+                triage_primary_model=None,
+                triage_fallback_base_url="https://fb.example.test/v1",
+                triage_fallback_api_key="sk-fb",
+                triage_fallback_model="fb-m",
+            )
+        )

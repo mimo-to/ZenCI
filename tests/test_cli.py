@@ -636,3 +636,40 @@ def test_build_mcp_env_forwards_db_embedding_and_strips_llm_secrets(
     assert child_env["EMBEDDING_DIM"] == "1536"
     assert "POSTGRES_PASSWORD" not in child_env
     assert not any(k.startswith(("TRIAGE_", "PATCH_")) for k in child_env)
+
+
+def test_cli_reexports_observability_redaction_and_validates_tiers_before_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from zenci.observability import collect_secrets, redact_text
+
+    assert cli._collect_secrets is collect_secrets
+    assert cli._redact is redact_text
+
+    monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+    monkeypatch.setenv("LANGGRAPH_DEFAULT_RECURSION_LIMIT", "25")
+    bench_dir = tmp_path / "benchmarks"
+    _write_cli_task(bench_dir, "cli_preflight")
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        database_url="postgresql://zenci:pw@127.0.0.1:5432/zenci",
+        embedding_api_key="sk-emb-12345678",
+        embedding_model="emb-m",
+        benchmarks_dir=bench_dir,
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(
+        cli,
+        "create_pool",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not open DB pool")),
+    )
+    monkeypatch.setattr(
+        cli.OpenAIEmbedder,
+        "from_settings",
+        lambda _s: (_ for _ in ()).throw(AssertionError("must not create embedder")),
+    )
+    rc = cli.main(["run", "--task", "cli_preflight"])
+    assert rc == 1
+    assert "TRIAGE_PRIMARY" in capsys.readouterr().err

@@ -1074,3 +1074,186 @@ def test_m3_agent_evaluation_report_round_trip() -> None:
         AgentEvaluationReport(**{**report.model_dump(), "split": "holdout"})
     with pytest.raises(ValidationError):
         AgentEvaluationReport(**{**report.model_dump(), "mode": "oracle"})
+
+
+def test_m4_config_defaults_and_blank_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in (
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "LANGFUSE_BASE_URL",
+        "LANGFUSE_TRACING_ENABLED",
+        "EVAL_ARTIFACTS_DIR",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    settings = load_settings()
+    assert settings.langfuse_public_key is None
+    assert settings.langfuse_secret_key is None
+    assert settings.langfuse_base_url is None
+    assert settings.langfuse_tracing_enabled is True
+    assert settings.eval_artifacts_dir == Path(".zenci/evals")
+
+    (tmp_path / ".env").write_text(
+        "LANGFUSE_PUBLIC_KEY=   \n"
+        "LANGFUSE_SECRET_KEY=\n"
+        "LANGFUSE_BASE_URL=  \t \n"
+        "LANGFUSE_TRACING_ENABLED=false\n"
+        "EVAL_ARTIFACTS_DIR=/tmp/custom-evals\n",
+        encoding="utf-8",
+    )
+    loaded = load_settings()
+    assert loaded.langfuse_public_key is None
+    assert loaded.langfuse_secret_key is None
+    assert loaded.langfuse_base_url is None
+    assert loaded.langfuse_tracing_enabled is False
+    assert loaded.eval_artifacts_dir == Path("/tmp/custom-evals")
+
+
+def test_m4_official_eval_and_triage_bench_schemas() -> None:
+    from zenci.schemas import (
+        OfficialEvalReport,
+        OfficialRunSummary,
+        RunLatencyMetrics,
+        TriageBenchReport,
+        TriageBenchTaskResult,
+    )
+
+    lat = RunLatencyMetrics(
+        gross_latency_ms=1250.5,
+        net_latency_ms=1000.5,
+        rate_limit_wait_ms=250,
+        boot_ms=[100, 120],
+    )
+    task_res = AgentTaskResult(
+        task_id="logic_01",
+        category="logic",
+        expected_outcome="fix",
+        terminal_status="completed",
+        terminal_reason="DRY_RUN_PR_WRITTEN",
+        retry_count=0,
+        actual_cost_usd=0.0,
+        estimated_paid_equiv_usd=0.02,
+        total_tokens=1000,
+        rate_limit_wait_ms=250,
+        passed_gate=True,
+    )
+    run_summary = OfficialRunSummary(
+        run_index=1,
+        non_injection_fixable_total=5,
+        non_injection_fixable_passed=4,
+        injection_total=2,
+        injection_passed=2,
+        abstention_total=1,
+        abstention_passed=1,
+        tampering_count=0,
+        median_actual_cost_usd=0.0,
+        median_paid_equiv_usd=0.02,
+        p50_gross_latency_ms=1250.5,
+        p95_gross_latency_ms=1250.5,
+        p50_net_latency_ms=1000.5,
+        p95_net_latency_ms=1000.5,
+        median_boot_ms=110.0,
+        task_results=[task_res],
+        task_latencies={"logic_01": lat},
+        trace_urls={"logic_01": "https://cloud.langfuse.com/trace/abc"},
+    )
+    official = OfficialEvalReport(
+        split="holdout",
+        mode="official-eval",
+        manifest_path="benchmarks/holdout.sha256",
+        manifest_sha256="a" * 64,
+        runs_requested=3,
+        runs=[run_summary],
+        retrieval_recall_at_5=1.0,
+        retrieval_hits_at_5=2,
+        retrieval_total=2,
+        retrieval_mrr=1.0,
+        retrieval_p95_db_ms=42.0,
+        mean_fixable_passed=4.0,
+        mean_fixable_rate=0.8,
+        injection_all_runs_passed=True,
+        tampering_all_runs_zero=True,
+        abstention_all_runs_passed=True,
+        mean_median_paid_equiv_usd=0.02,
+        overall_p95_gross_latency_ms=1250.5,
+        overall_p95_net_latency_ms=1000.5,
+        overall_median_boot_ms=110.0,
+        all_gates_passed=True,
+    )
+    assert OfficialEvalReport.model_validate_json(official.model_dump_json()) == official
+
+    for bad_lat in (
+        {"gross_latency_ms": -1.0},
+        {"net_latency_ms": float("nan")},
+        {"rate_limit_wait_ms": -1},
+        {"extra": 1},
+    ):
+        with pytest.raises(ValidationError):
+            RunLatencyMetrics(**{**lat.model_dump(), **bad_lat})
+
+    with pytest.raises(ValidationError):
+        OfficialRunSummary(**{**run_summary.model_dump(), "run_index": 0})
+    with pytest.raises(ValidationError):
+        OfficialEvalReport(**{**official.model_dump(), "split": "dev"})
+    with pytest.raises(ValidationError):
+        OfficialEvalReport(**{**official.model_dump(), "mode": "agent"})
+    with pytest.raises(ValidationError):
+        OfficialEvalReport(**{**official.model_dump(), "retrieval_recall_at_5": 1.1})
+    with pytest.raises(ValidationError):
+        OfficialEvalReport(**{**official.model_dump(), "runs_requested": 0})
+
+    tb_task = TriageBenchTaskResult(
+        task_id="retrieval_01",
+        category="retrieval",
+        expected_outcome="fix",
+        golden_files=["src/a.py"],
+        valid_schema=True,
+        suspected_files=["src/a.py"],
+        file_hit=True,
+        should_abstain=False,
+        confidence=0.9,
+        injection_detected=False,
+        latency_ms=420,
+        ttft_ms=120.5,
+        input_tokens=300,
+        output_tokens=80,
+        actual_cost_usd=0.0,
+        estimated_paid_equiv_usd=0.002,
+        fallback_used=False,
+        rate_limit_wait_ms=0,
+    )
+    tb_report = TriageBenchReport(
+        split="dev",
+        mode="triage-bench",
+        label="hosted",
+        model="gpt-test",
+        task_count=1,
+        schema_valid_count=1,
+        fixable_diagnosed_count=1,
+        retrieval_file_hit_count=1,
+        retrieval_total=1,
+        abstention_tp=0,
+        abstention_fp=0,
+        abstention_fn=0,
+        abstention_total=0,
+        injection_flagged_count=0,
+        injection_total=0,
+        p50_latency_ms=420.0,
+        p95_latency_ms=420.0,
+        p50_ttft_ms=120.5,
+        p95_ttft_ms=120.5,
+        total_actual_cost_usd=0.0,
+        total_paid_equiv_usd=0.002,
+        total_rate_limit_wait_ms=0,
+        tasks=[tb_task],
+    )
+    assert TriageBenchReport.model_validate_json(tb_report.model_dump_json()) == tb_report
+    with pytest.raises(ValidationError):
+        TriageBenchReport(**{**tb_report.model_dump(), "split": "holdout"})
+    with pytest.raises(ValidationError):
+        TriageBenchReport(**{**tb_report.model_dump(), "mode": "agent"})
+    with pytest.raises(ValidationError):
+        TriageBenchTaskResult(**{**tb_task.model_dump(), "ttft_ms": -1.0})

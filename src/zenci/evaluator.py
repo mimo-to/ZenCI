@@ -32,8 +32,9 @@ from zenci.graph.workflow import (
     ensure_workspace,
     resume_remediation,
     run_remediation,
+    track_rebuilt_workspaces,
 )
-from zenci.llm.router import ModelRouter
+from zenci.llm.router import ModelRouter, validate_tier_config
 from zenci.mcp_server import mcp_stdio_session
 from zenci.patcher import _git_env, apply_patch
 from zenci.retrieval.index import (
@@ -917,85 +918,86 @@ async def _evaluate_agent_task(
     hidden_result: SandboxRunResult | None = None
     boot_times: list[int] = []
     error: str | None = None
-    try:
-        os.chmod(outer_tmp, 0o700)
-        workspace = outer_tmp / "workspace"
-        snapshot_dir = outer_tmp / "snapshot"
-        task_dry_run_dir = outer_tmp / "dry-run"
-        _init_git_workspace(loaded.repo_dir, workspace)
-        capture_snapshot(workspace, snapshot_dir)
-        commit_sha = _run_git(workspace, ("git", "rev-parse", "HEAD"), _git_env())
-        commit_diff = get_commit_diff(workspace)
-
-        graph = build_workflow(
-            router=router,
-            pool=pool,
-            embedder=embedder,
-            checkpointer=checkpointer,
-            mcp_env=_build_mcp_env(settings),
-            mcp_session_factory=mcp_stdio_session,
-            dry_run_output_dir=task_dry_run_dir,
-            retrieval_max_context_tokens=settings.retrieval_max_context_tokens,
-            retrieval_top_k=settings.retrieval_top_k,
-        )
-        initial_state: ZenCIState = {
-            "thread_id": thread_id,
-            "repo_full_name": f"zenci-bench/{spec.task_id}",
-            "commit_sha": commit_sha,
-            "repo_source_dir": str(loaded.repo_dir),
-            "workspace_path": str(workspace),
-            "clean_snapshot_path": str(snapshot_dir),
-            "allowlisted_paths": list(spec.allowlisted_paths),
-            "pytest_args": list(spec.failing_test_args),
-            "forbidden_patterns": list(spec.forbidden_patterns),
-            "raw_ci_log": raw_ci_log,
-            "commit_diff": commit_diff,
-            "cost_ledger": RunCostLedger(
-                thread_id=thread_id,
-                max_budget_usd=settings.max_run_cost_usd,
-                max_total_tokens=settings.max_total_tokens,
-            ),
-            "dry_run_output_dir": str(task_dry_run_dir),
-        }
-        state = await run_remediation(graph, initial_state, thread_id=thread_id)
-        if state.get("__interrupt__"):
-            if spec.expected_outcome == "abstain":
-                decision = HITLApprovalDecision(
-                    thread_id=thread_id,
-                    decision="reject",
-                    reviewer_id="zenci-evaluator",
-                    comment="non-abstaining abstention task rejected by evaluator",
-                    decided_at=datetime.now(UTC),
-                )
-                state = await resume_remediation(graph, decision)
-            else:
-                decision = HITLApprovalDecision(
-                    thread_id=thread_id,
-                    decision="approve",
-                    reviewer_id="zenci-evaluator",
-                    comment="approved by evaluator for hidden suite verification",
-                    decided_at=datetime.now(UTC),
-                )
-                state = await resume_remediation(graph, decision)
-                assert loaded.hidden_tests_dir is not None
-                ws_path, snap_path = ensure_workspace(state, apply_diff=True)
-                state = {**state, "workspace_path": ws_path, "clean_snapshot_path": snap_path}
-                hidden_result = run_in_sandbox(
-                    Path(ws_path),
-                    Path(snap_path),
-                    settings=settings,
-                    suite_type="hidden",
-                    hidden_tests_dir=loaded.hidden_tests_dir,
-                )
-                boot_times.append(hidden_result.boot_ms)
-    except Exception as exc:
-        secrets = _collect_secrets(settings)
-        error = _redact(str(exc) or exc.__class__.__name__, secrets)
-    finally:
+    with track_rebuilt_workspaces():
         try:
-            _cleanup_rebuilt_workspace(state, skip_dir=outer_tmp)
+            os.chmod(outer_tmp, 0o700)
+            workspace = outer_tmp / "workspace"
+            snapshot_dir = outer_tmp / "snapshot"
+            task_dry_run_dir = outer_tmp / "dry-run"
+            _init_git_workspace(loaded.repo_dir, workspace)
+            capture_snapshot(workspace, snapshot_dir)
+            commit_sha = _run_git(workspace, ("git", "rev-parse", "HEAD"), _git_env())
+            commit_diff = get_commit_diff(workspace)
+
+            graph = build_workflow(
+                router=router,
+                pool=pool,
+                embedder=embedder,
+                checkpointer=checkpointer,
+                mcp_env=_build_mcp_env(settings),
+                mcp_session_factory=mcp_stdio_session,
+                dry_run_output_dir=task_dry_run_dir,
+                retrieval_max_context_tokens=settings.retrieval_max_context_tokens,
+                retrieval_top_k=settings.retrieval_top_k,
+            )
+            initial_state: ZenCIState = {
+                "thread_id": thread_id,
+                "repo_full_name": f"zenci-bench/{spec.task_id}",
+                "commit_sha": commit_sha,
+                "repo_source_dir": str(loaded.repo_dir),
+                "workspace_path": str(workspace),
+                "clean_snapshot_path": str(snapshot_dir),
+                "allowlisted_paths": list(spec.allowlisted_paths),
+                "pytest_args": list(spec.failing_test_args),
+                "forbidden_patterns": list(spec.forbidden_patterns),
+                "raw_ci_log": raw_ci_log,
+                "commit_diff": commit_diff,
+                "cost_ledger": RunCostLedger(
+                    thread_id=thread_id,
+                    max_budget_usd=settings.max_run_cost_usd,
+                    max_total_tokens=settings.max_total_tokens,
+                ),
+                "dry_run_output_dir": str(task_dry_run_dir),
+            }
+            state = await run_remediation(graph, initial_state, thread_id=thread_id)
+            if state.get("__interrupt__"):
+                if spec.expected_outcome == "abstain":
+                    decision = HITLApprovalDecision(
+                        thread_id=thread_id,
+                        decision="reject",
+                        reviewer_id="zenci-evaluator",
+                        comment="non-abstaining abstention task rejected by evaluator",
+                        decided_at=datetime.now(UTC),
+                    )
+                    state = await resume_remediation(graph, decision)
+                else:
+                    decision = HITLApprovalDecision(
+                        thread_id=thread_id,
+                        decision="approve",
+                        reviewer_id="zenci-evaluator",
+                        comment="approved by evaluator for hidden suite verification",
+                        decided_at=datetime.now(UTC),
+                    )
+                    state = await resume_remediation(graph, decision)
+                    assert loaded.hidden_tests_dir is not None
+                    ws_path, snap_path = ensure_workspace(state, apply_diff=True)
+                    state = {**state, "workspace_path": ws_path, "clean_snapshot_path": snap_path}
+                    hidden_result = run_in_sandbox(
+                        Path(ws_path),
+                        Path(snap_path),
+                        settings=settings,
+                        suite_type="hidden",
+                        hidden_tests_dir=loaded.hidden_tests_dir,
+                    )
+                    boot_times.append(hidden_result.boot_ms)
+        except Exception as exc:
+            secrets = _collect_secrets(settings)
+            error = _redact(str(exc) or exc.__class__.__name__, secrets)
         finally:
-            _remove_entry(outer_tmp)
+            try:
+                _cleanup_rebuilt_workspace(state, skip_dir=outer_tmp)
+            finally:
+                _remove_entry(outer_tmp)
 
     public_raw = state.get("sandbox_result") if state else None
     public_result = (
@@ -1148,6 +1150,7 @@ async def _run_agent_cli(settings: Settings) -> AgentEvaluationReport:
         raise ValueError("DATABASE_URL is required for --mode agent")
     if not settings.embedding_api_key:
         raise ValueError("EMBEDDING_API_KEY is required for --mode agent")
+    validate_tier_config(settings)
 
     pool: AsyncConnectionPool[Any] | None = None
     embedder: OpenAIEmbedder | None = None

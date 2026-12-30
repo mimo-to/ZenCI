@@ -13,94 +13,26 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import unquote, urlsplit
 
 import openai
-from psycopg.conninfo import conninfo_to_dict
 
-from zenci.config import Settings, load_settings, parse_extra_headers
+from zenci.config import Settings, load_settings
 from zenci.db import create_pool, verify_db_ready
-from zenci.llm.router import ModelRouter, TierName
+from zenci.llm.router import ModelRouter, TierName, validate_tier_config
+from zenci.observability import collect_secrets as _collect_secrets
+from zenci.observability import redact_text as _redact
 from zenci.retrieval.index import OpenAIEmbedder
 from zenci.schemas import HITLApprovalDecision, RunCostLedger, _StrictModel
 
-_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)\S+")
-_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
 _AUTH_STATUS_RE = re.compile(r"\b(?:401|403)\b")
-_SMOKE_PROBE_TEXT = "zenci smoke-test connectivity probe"
-_MIN_HEADER_SECRET_LEN = 4
-_DB_OPEN_TIMEOUT_S = 5.0
-_ENDPOINT_PREFIXES = (
-    "embedding",
-    "triage_primary",
-    "triage_fallback",
-    "patch_primary",
-    "patch_fallback",
-)
 
 
 class _SmokeProbe(_StrictModel):
     ok: bool
 
 
-def _add_header_secrets(raw_json: str | None, env_name: str, secrets: set[str]) -> None:
-    if not raw_json:
-        return
-    try:
-        headers = parse_extra_headers(raw_json, env_name=env_name)
-    except ValueError:
-        return
-    for value in headers.values():
-        if not value:
-            continue
-        stripped = value.strip()
-        if stripped.lower().startswith("bearer "):
-            token = stripped[7:].strip()
-            if len(token) >= _MIN_HEADER_SECRET_LEN:
-                secrets.add(token)
-        if len(value) >= _MIN_HEADER_SECRET_LEN:
-            secrets.add(value)
-
-
-def _collect_secrets(settings: Settings) -> list[str]:
-    secrets: set[str] = set()
-    for prefix in _ENDPOINT_PREFIXES:
-        api_key = getattr(settings, f"{prefix}_api_key", None)
-        if api_key:
-            secrets.add(api_key)
-        _add_header_secrets(
-            getattr(settings, f"{prefix}_extra_headers_json", None),
-            f"{prefix.upper()}_EXTRA_HEADERS_JSON",
-            secrets,
-        )
-    if settings.database_url:
-        password: str | None = None
-        try:
-            password = urlsplit(settings.database_url).password
-        except ValueError:
-            password = None
-        if not password:
-            try:
-                raw_pw = conninfo_to_dict(settings.database_url).get("password")
-                if isinstance(raw_pw, str) and raw_pw:
-                    password = raw_pw
-            except Exception:
-                password = None
-        if password:
-            secrets.add(password)
-            decoded = unquote(password)
-            if decoded:
-                secrets.add(decoded)
-    return sorted(secrets, key=len, reverse=True)
-
-
-def _redact(text: str, secrets: Sequence[str]) -> str:
-    redacted = text
-    for secret in secrets:
-        redacted = redacted.replace(secret, "[REDACTED]")
-    redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
-    redacted = _SK_KEY_RE.sub("sk-[REDACTED]", redacted)
-    return redacted
+_SMOKE_PROBE_TEXT = "zenci smoke-test connectivity probe"
+_DB_OPEN_TIMEOUT_S = 5.0
 
 
 async def _check_db(settings: Settings) -> dict[str, Any]:
@@ -314,7 +246,7 @@ async def _run_task_cli(
     from zenci.db import migrate as db_migrate
     from zenci.evaluator import _init_git_workspace, _load_task, _run_git
     from zenci.graph.state import build_checkpointer_serde
-    from zenci.graph.workflow import build_workflow, run_remediation
+    from zenci.graph.workflow import build_workflow, run_remediation, track_rebuilt_workspaces
     from zenci.mcp_server import mcp_stdio_session
     from zenci.patcher import _git_env
     from zenci.retrieval.index import get_commit_diff
@@ -333,6 +265,7 @@ async def _run_task_cli(
         raise ValueError("DATABASE_URL is required for 'zenci run'")
     if not settings.embedding_api_key:
         raise ValueError("EMBEDDING_API_KEY is required for 'zenci run'")
+    validate_tier_config(settings)
 
     raw_ci_log = (task_dir / "ci_failure.log").read_text(encoding="utf-8")
     outer_tmp = Path(tempfile.mkdtemp(prefix="zenci-cli-"))
@@ -343,63 +276,64 @@ async def _run_task_cli(
     embedder: Any | None = None
     router: Any | None = None
     result: dict[str, Any] | None = None
-    try:
-        os.chmod(outer_tmp, 0o700)
-        _init_git_workspace(loaded.repo_dir, workspace)
-        capture_snapshot(workspace, snapshot_dir)
-        commit_sha = _run_git(workspace, ("git", "rev-parse", "HEAD"), _git_env())
-        commit_diff = get_commit_diff(workspace)
-
-        pool = create_pool(settings.database_url, min_size=1, max_size=4)
-        embedder = OpenAIEmbedder.from_settings(settings)
-        router = ModelRouter.from_settings(settings)
-        await pool.open(wait=True, timeout=_DB_OPEN_TIMEOUT_S)
-        await db_migrate(pool)
-        checkpointer = AsyncPostgresSaver(pool, serde=build_checkpointer_serde())
-        await checkpointer.setup()
-
-        graph = build_workflow(
-            router=router,
-            pool=pool,
-            embedder=embedder,
-            checkpointer=checkpointer,
-            mcp_env=_build_mcp_env(settings),
-            mcp_session_factory=mcp_stdio_session,
-            dry_run_output_dir=settings.dry_run_output_dir,
-            retrieval_max_context_tokens=settings.retrieval_max_context_tokens,
-            retrieval_top_k=settings.retrieval_top_k,
-        )
-        initial_state: dict[str, Any] = {
-            "thread_id": thread_id,
-            "repo_full_name": f"zenci-bench/{spec.task_id}",
-            "commit_sha": commit_sha,
-            "repo_source_dir": str(loaded.repo_dir),
-            "workspace_path": str(workspace),
-            "clean_snapshot_path": str(snapshot_dir),
-            "allowlisted_paths": list(spec.allowlisted_paths),
-            "pytest_args": list(spec.failing_test_args),
-            "forbidden_patterns": list(spec.forbidden_patterns),
-            "raw_ci_log": raw_ci_log,
-            "commit_diff": commit_diff,
-            "cost_ledger": ledger,
-            "dry_run_output_dir": str(settings.dry_run_output_dir),
-        }
-        result = await run_remediation(graph, initial_state, thread_id=thread_id)
-    finally:
+    with track_rebuilt_workspaces():
         try:
-            if router is not None and hasattr(router, "aclose"):
-                await router.aclose()
+            os.chmod(outer_tmp, 0o700)
+            _init_git_workspace(loaded.repo_dir, workspace)
+            capture_snapshot(workspace, snapshot_dir)
+            commit_sha = _run_git(workspace, ("git", "rev-parse", "HEAD"), _git_env())
+            commit_diff = get_commit_diff(workspace)
+
+            pool = create_pool(settings.database_url, min_size=1, max_size=4)
+            embedder = OpenAIEmbedder.from_settings(settings)
+            router = ModelRouter.from_settings(settings)
+            await pool.open(wait=True, timeout=_DB_OPEN_TIMEOUT_S)
+            await db_migrate(pool)
+            checkpointer = AsyncPostgresSaver(pool, serde=build_checkpointer_serde())
+            await checkpointer.setup()
+
+            graph = build_workflow(
+                router=router,
+                pool=pool,
+                embedder=embedder,
+                checkpointer=checkpointer,
+                mcp_env=_build_mcp_env(settings),
+                mcp_session_factory=mcp_stdio_session,
+                dry_run_output_dir=settings.dry_run_output_dir,
+                retrieval_max_context_tokens=settings.retrieval_max_context_tokens,
+                retrieval_top_k=settings.retrieval_top_k,
+            )
+            initial_state: dict[str, Any] = {
+                "thread_id": thread_id,
+                "repo_full_name": f"zenci-bench/{spec.task_id}",
+                "commit_sha": commit_sha,
+                "repo_source_dir": str(loaded.repo_dir),
+                "workspace_path": str(workspace),
+                "clean_snapshot_path": str(snapshot_dir),
+                "allowlisted_paths": list(spec.allowlisted_paths),
+                "pytest_args": list(spec.failing_test_args),
+                "forbidden_patterns": list(spec.forbidden_patterns),
+                "raw_ci_log": raw_ci_log,
+                "commit_diff": commit_diff,
+                "cost_ledger": ledger,
+                "dry_run_output_dir": str(settings.dry_run_output_dir),
+            }
+            result = await run_remediation(graph, initial_state, thread_id=thread_id)
         finally:
             try:
-                if embedder is not None and hasattr(embedder, "aclose"):
-                    await embedder.aclose()
+                if router is not None and hasattr(router, "aclose"):
+                    await router.aclose()
             finally:
                 try:
-                    if pool is not None:
-                        await pool.close()
+                    if embedder is not None and hasattr(embedder, "aclose"):
+                        await embedder.aclose()
                 finally:
-                    _cleanup_rebuilt_workspace(result, skip_dir=outer_tmp)
-                    _remove_entry(outer_tmp)
+                    try:
+                        if pool is not None:
+                            await pool.close()
+                    finally:
+                        _cleanup_rebuilt_workspace(result, skip_dir=outer_tmp)
+                        _remove_entry(outer_tmp)
 
     assert result is not None
     if result.get("__interrupt__"):
@@ -419,7 +353,12 @@ async def _hitl_decision_cli(
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
     from zenci.graph.state import build_checkpointer_serde
-    from zenci.graph.workflow import build_workflow, get_thread_state, resume_remediation
+    from zenci.graph.workflow import (
+        build_workflow,
+        get_thread_state,
+        resume_remediation,
+        track_rebuilt_workspaces,
+    )
 
     decision = HITLApprovalDecision(
         thread_id=thread_id,
@@ -433,30 +372,31 @@ async def _hitl_decision_cli(
 
     pool = create_pool(settings.database_url, min_size=1, max_size=2)
     result: dict[str, Any] | None = None
-    try:
-        await pool.open(wait=True, timeout=_DB_OPEN_TIMEOUT_S)
-        checkpointer = AsyncPostgresSaver(pool, serde=build_checkpointer_serde())
-        await checkpointer.setup()
-        graph = build_workflow(
-            router=None,
-            checkpointer=checkpointer,
-            dry_run_output_dir=settings.dry_run_output_dir,
-        )
-        snapshot = await get_thread_state(graph, thread_id)
-        tasks = getattr(snapshot, "tasks", None) or ()
-        is_paused = (
-            snapshot is not None
-            and bool(getattr(snapshot, "next", None))
-            and any(bool(getattr(t, "interrupts", None)) for t in tasks)
-        )
-        if not is_paused:
-            raise ValueError(f"thread {thread_id} is not paused at HITL approval")
-        result = await resume_remediation(graph, decision)
-    finally:
+    with track_rebuilt_workspaces():
         try:
-            await pool.close()
+            await pool.open(wait=True, timeout=_DB_OPEN_TIMEOUT_S)
+            checkpointer = AsyncPostgresSaver(pool, serde=build_checkpointer_serde())
+            await checkpointer.setup()
+            graph = build_workflow(
+                router=None,
+                checkpointer=checkpointer,
+                dry_run_output_dir=settings.dry_run_output_dir,
+            )
+            snapshot = await get_thread_state(graph, thread_id)
+            tasks = getattr(snapshot, "tasks", None) or ()
+            is_paused = (
+                snapshot is not None
+                and bool(getattr(snapshot, "next", None))
+                and any(bool(getattr(t, "interrupts", None)) for t in tasks)
+            )
+            if not is_paused:
+                raise ValueError(f"thread {thread_id} is not paused at HITL approval")
+            result = await resume_remediation(graph, decision)
         finally:
-            _cleanup_rebuilt_workspace(result)
+            try:
+                await pool.close()
+            finally:
+                _cleanup_rebuilt_workspace(result)
 
     assert result is not None
     status = str(result.get("terminal_status") or "unknown")

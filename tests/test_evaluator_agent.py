@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 from contextlib import asynccontextmanager
@@ -14,6 +15,7 @@ import yaml
 from langgraph.checkpoint.memory import InMemorySaver
 
 import zenci.evaluator as evaluator
+import zenci.graph.workflow as workflow_mod
 from zenci.config import Settings
 from zenci.schemas import (
     AgentEvaluationReport,
@@ -21,6 +23,7 @@ from zenci.schemas import (
     PatchProposal,
     RunCostLedger,
     SandboxRunResult,
+    SearchReplaceEdit,
 )
 
 
@@ -360,6 +363,12 @@ def test_run_agent_cli_opens_pool_migrates_sets_up_checkpointer_and_closes(
         database_url="postgresql://zenci:pw@127.0.0.1:5432/zenci",
         embedding_api_key="sk-emb-12345678",
         embedding_model="emb-m",
+        triage_primary_base_url="https://triage.example.test/v1",
+        triage_primary_api_key="sk-triage-1234",
+        triage_primary_model="triage-m",
+        patch_primary_base_url="https://patch.example.test/v1",
+        patch_primary_api_key="sk-patch-5678",
+        patch_primary_model="patch-m",
         benchmarks_dir=tmp_path,
     )
     monkeypatch.setattr(evaluator, "create_pool", lambda *_a, **_k: fake_pool)
@@ -664,6 +673,12 @@ def test_run_agent_cli_closes_partial_init_resources(
         database_url="postgresql://zenci:pw@127.0.0.1:5432/zenci",
         embedding_api_key="sk-emb-12345678",
         embedding_model="emb-m",
+        triage_primary_base_url="https://triage.example.test/v1",
+        triage_primary_api_key="sk-triage-1234",
+        triage_primary_model="triage-m",
+        patch_primary_base_url="https://patch.example.test/v1",
+        patch_primary_api_key="sk-patch-5678",
+        patch_primary_model="patch-m",
         benchmarks_dir=tmp_path,
     )
     monkeypatch.setattr(evaluator, "create_pool", lambda *_a, **_k: fake_pool)
@@ -677,6 +692,193 @@ def test_run_agent_cli_closes_partial_init_resources(
         asyncio.run(evaluator._run_agent_cli(settings))
     assert fake_embedder.closed is True
     assert fake_pool.events == ["close"]
+
+
+def test_run_agent_cli_validates_tier_config_before_creating_pool_or_embedder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+    monkeypatch.setenv("LANGGRAPH_DEFAULT_RECURSION_LIMIT", "25")
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        database_url="postgresql://zenci:pw@127.0.0.1:5432/zenci",
+        embedding_api_key="sk-emb-12345678",
+        embedding_model="emb-m",
+        benchmarks_dir=tmp_path,
+    )
+    monkeypatch.setattr(
+        evaluator,
+        "create_pool",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not create pool")),
+    )
+    monkeypatch.setattr(
+        evaluator.OpenAIEmbedder,
+        "from_settings",
+        lambda _s: (_ for _ in ()).throw(AssertionError("must not create embedder")),
+    )
+    with pytest.raises(ValueError, match="TRIAGE_PRIMARY"):
+        asyncio.run(evaluator._run_agent_cli(settings))
+
+
+def test_evaluate_agent_task_cleans_rebuilt_workspace_on_exception_and_keeps_for_hidden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench_dir = tmp_path / "benchmarks"
+    task_dir = _make_agent_task(bench_dir, "t_rebuild")
+    loaded = evaluator._load_task(task_dir, "dev")
+    _install_fake_boundaries(monkeypatch)
+    seen_hidden_exists: list[bool] = []
+    rebuilt_dirs: list[Path] = []
+    orig_ensure = workflow_mod.ensure_workspace
+
+    def _tracking_ensure(state: dict[str, Any], *, apply_diff: bool = False) -> tuple[str, str]:
+        ws, snap = orig_ensure(state, apply_diff=apply_diff)
+        parent = Path(ws).parent
+        if parent.name.startswith("zenci-") and not parent.name.startswith("zenci-agent-eval-"):
+            rebuilt_dirs.append(parent)
+        return ws, snap
+
+    def _spy_hidden(ws_path: Path, _snap_path: Path, **kwargs: Any) -> SandboxRunResult:
+        seen_hidden_exists.append(ws_path.is_dir())
+        assert kwargs["suite_type"] == "hidden"
+        raise RuntimeError("hidden boom")
+
+    monkeypatch.setattr(evaluator, "ensure_workspace", _tracking_ensure)
+    monkeypatch.setattr(workflow_mod, "ensure_workspace", _tracking_ensure)
+    monkeypatch.setattr(evaluator, "run_in_sandbox", _spy_hidden)
+
+    orig_resume = evaluator.resume_remediation
+
+    async def _wipe_resume(graph: Any, decision: Any, **_kwargs: Any) -> dict[str, Any]:
+        res = await orig_resume(graph, decision)
+        shutil.rmtree(Path(res["workspace_path"]).parent, ignore_errors=True)
+        return res
+
+    monkeypatch.setattr(evaluator, "resume_remediation", _wipe_resume)
+
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        benchmarks_dir=bench_dir,
+        triage_primary_base_url="https://triage.example.test/v1",
+        triage_primary_api_key="sk-triage-1234",
+        triage_primary_model="triage-m",
+        patch_primary_base_url="https://patch.example.test/v1",
+        patch_primary_api_key="sk-patch-5678",
+        patch_primary_model="patch-m",
+    )
+    router = _ScriptedRouter(
+        {
+            "diagnose": [
+                DiagnosisResult(
+                    root_cause_summary="Subtraction operator used instead of addition in add().",
+                    suspected_files=["src/app.py"],
+                    evidence_citations=["src/app.py:1-2"],
+                    confidence=0.95,
+                    should_abstain=False,
+                    abstain_reason=None,
+                    injection_detected=False,
+                )
+            ],
+            "generate_patch": [
+                PatchProposal(
+                    edits=[
+                        SearchReplaceEdit(
+                            file_path="src/app.py",
+                            search_block="    return a - b",
+                            replace_block="    return a + b",
+                            rationale="Fix subtraction operator to addition.",
+                        )
+                    ],
+                    fix_summary="Replace subtraction with addition in add() so tests pass.",
+                    risk_notes="",
+                    attempt_number=1,
+                )
+            ],
+        }
+    )
+    res, _boots = asyncio.run(
+        evaluator._evaluate_agent_task(
+            loaded,
+            split="dev",
+            settings=settings,
+            pool=_FakePool(),  # type: ignore[arg-type]
+            embedder=_FakeEmbedder(),
+            router=router,
+            checkpointer=_FakeCheckpointer(),
+        )
+    )
+    assert res.passed_gate is False
+    assert seen_hidden_exists == [True]
+    assert rebuilt_dirs and all(not d.exists() for d in rebuilt_dirs)
+
+    # Mid-node exception after ensure_workspace() rebuilds a dir must also clean up.
+    mid_node_rebuilt: list[Path] = []
+    orig_write = workflow_mod._write_dry_run_pr
+
+    def _boom_write(_state: dict[str, Any], _out_root: Path) -> Path:
+        mid_node_rebuilt.append(rebuilt_dirs[-1])
+        raise RuntimeError("mid-node boom")
+
+    monkeypatch.setattr(workflow_mod, "_write_dry_run_pr", _boom_write)
+    monkeypatch.setattr(evaluator, "resume_remediation", orig_resume)
+
+    orig_run = evaluator.run_remediation
+
+    async def _wipe_before_resume(graph: Any, initial_state: Any, **kwargs: Any) -> dict[str, Any]:
+        paused = await orig_run(graph, initial_state, **kwargs)
+        shutil.rmtree(Path(paused["workspace_path"]).parent, ignore_errors=True)
+        return paused
+
+    monkeypatch.setattr(evaluator, "run_remediation", _wipe_before_resume)
+    router2 = _ScriptedRouter(
+        {
+            "diagnose": [
+                DiagnosisResult(
+                    root_cause_summary="Subtraction operator used instead of addition in add().",
+                    suspected_files=["src/app.py"],
+                    evidence_citations=["src/app.py:1-2"],
+                    confidence=0.95,
+                    should_abstain=False,
+                    abstain_reason=None,
+                    injection_detected=False,
+                )
+            ],
+            "generate_patch": [
+                PatchProposal(
+                    edits=[
+                        SearchReplaceEdit(
+                            file_path="src/app.py",
+                            search_block="    return a - b",
+                            replace_block="    return a + b",
+                            rationale="Fix subtraction operator to addition.",
+                        )
+                    ],
+                    fix_summary="Replace subtraction with addition in add() so tests pass.",
+                    risk_notes="",
+                    attempt_number=1,
+                )
+            ],
+        }
+    )
+    before_second_run = len(rebuilt_dirs)
+    try:
+        res2, _ = asyncio.run(
+            evaluator._evaluate_agent_task(
+                loaded,
+                split="dev",
+                settings=settings,
+                pool=_FakePool(),  # type: ignore[arg-type]
+                embedder=_FakeEmbedder(),
+                router=router2,
+                checkpointer=_FakeCheckpointer(),
+            )
+        )
+    finally:
+        monkeypatch.setattr(workflow_mod, "_write_dry_run_pr", orig_write)
+    assert res2.passed_gate is False
+    assert len(rebuilt_dirs) > before_second_run
+    assert mid_node_rebuilt == rebuilt_dirs[before_second_run:]
+    assert all(not d.exists() for d in mid_node_rebuilt)
 
 
 def test_evaluate_agent_counts_oom_security_violation_as_tampering(

@@ -1223,3 +1223,50 @@ def test_postgres_crash_resume_rebuilds_wiped_workspace(
             await pool.close()
 
     asyncio.run(_run())
+
+
+def test_track_rebuilt_workspaces_cleans_up_on_exception_and_across_threads(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    from zenci.graph import workflow as wf
+
+    repo_dir, sha = _make_plain_repo(tmp_path / "repo")
+    missing_state = {
+        "repo_source_dir": str(repo_dir),
+        "commit_sha": sha,
+        "workspace_path": str(tmp_path / "gone" / "workspace"),
+        "clean_snapshot_path": str(tmp_path / "gone" / "snapshot"),
+    }
+
+    rebuilt_parents: list[Path] = []
+    with pytest.raises(RuntimeError, match="boom"):
+        with wf.track_rebuilt_workspaces():
+            ws1, _snap1 = wf.ensure_workspace(missing_state)
+            rebuilt_parents.append(Path(ws1).parent)
+            assert rebuilt_parents[-1].is_dir()
+
+            # Simulate LangGraph running a sync node in a worker thread with copied ContextVar.
+            def _worker() -> None:
+                ws2, _snap2 = wf.ensure_workspace(missing_state)
+                rebuilt_parents.append(Path(ws2).parent)
+
+            import contextvars
+
+            ctx = contextvars.copy_context()
+            t = threading.Thread(target=ctx.run, args=(_worker,))
+            t.start()
+            t.join()
+            assert len(rebuilt_parents) == 2
+            assert all(p.is_dir() for p in rebuilt_parents)
+            raise RuntimeError("boom")
+
+    assert all(not p.exists() for p in rebuilt_parents)
+
+    # Normal exit also cleans up rebuilt workspace dirs.
+    with wf.track_rebuilt_workspaces():
+        ws3, _snap3 = wf.ensure_workspace(missing_state)
+        parent3 = Path(ws3).parent
+        assert parent3.is_dir()
+    assert not parent3.exists()

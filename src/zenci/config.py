@@ -122,6 +122,11 @@ class Settings(BaseSettings):
     max_run_cost_usd: float = Field(default=0.50, gt=0, allow_inf_nan=False)
     max_total_tokens: int = Field(default=120_000, ge=1_000)
     dry_run_output_dir: Path = Path(".zenci/dry-run")
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+    langfuse_base_url: str | None = None
+    langfuse_tracing_enabled: bool = True
+    eval_artifacts_dir: Path = Path(".zenci/evals")
 
     @field_validator(
         "database_url",
@@ -145,6 +150,9 @@ class Settings(BaseSettings):
         "patch_fallback_api_key",
         "patch_fallback_model",
         "patch_fallback_extra_headers_json",
+        "langfuse_public_key",
+        "langfuse_secret_key",
+        "langfuse_base_url",
         mode="before",
     )
     @classmethod

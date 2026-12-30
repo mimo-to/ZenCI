@@ -15,6 +15,7 @@ build/
 
 # Local outputs & agent workspace
 artifacts/
+.zenci/
 .agents/workspace/
 .opencode/
 .planning/

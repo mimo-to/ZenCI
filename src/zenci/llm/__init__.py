@@ -4,6 +4,7 @@ from zenci.llm.router import (
     RouterError,
     TierName,
     build_strict_json_schema,
+    validate_tier_config,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "RouterError",
     "TierName",
     "build_strict_json_schema",
+    "validate_tier_config",
 ]
