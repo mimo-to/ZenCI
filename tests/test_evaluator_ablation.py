@@ -128,7 +128,7 @@ def test_holdout_ablation_fails_fast_before_settings_db_or_embedder(
     assert "holdout" in err
 
     with pytest.raises(SystemExit) as bad_mode_exc:
-        evaluator.main(["--split", "dev", "--mode", "agent"])
+        evaluator.main(["--split", "dev", "--mode", "unknown"])
     assert bad_mode_exc.value.code == 2
 
     bad_env = tmp_path / ".env"

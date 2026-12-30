@@ -94,7 +94,7 @@ def _settings(**overrides: Any) -> Settings:
         "patch_primary_model": "patch-model-a",
     }
     base.update(overrides)
-    return Settings(**base)
+    return Settings(_env_file=None, **base)  # type: ignore[call-arg]
 
 
 def _valid_diagnosis_json() -> str:
@@ -177,13 +177,18 @@ def test_build_strict_json_schema_recursive_sanitization() -> None:
 def test_from_settings_rejects_partial_endpoint_config_and_bad_headers() -> None:
     with pytest.raises(ValueError, match="TRIAGE_PRIMARY"):
         ModelRouter.from_settings(
-            Settings(triage_primary_base_url="https://a.test/v1", triage_primary_model="m1")
+            Settings(
+                _env_file=None,  # type: ignore[call-arg]
+                triage_primary_base_url="https://a.test/v1",
+                triage_primary_model="m1",
+            )
         )
     with pytest.raises(ValueError, match="PATCH_FALLBACK"):
         ModelRouter.from_settings(_settings(patch_fallback_api_key="sk-only-key"))
     with pytest.raises(ValueError, match="TRIAGE_FALLBACK"):
         ModelRouter.from_settings(
             Settings(
+                _env_file=None,  # type: ignore[call-arg]
                 triage_fallback_base_url="https://fb.test/v1",
                 triage_fallback_api_key="sk-fb",
                 triage_fallback_model="fb-model",

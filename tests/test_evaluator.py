@@ -565,7 +565,7 @@ def test_evaluator_cli_exit_codes_and_json_stdout(tmp_path: Path) -> None:
     assert "FAIL" in fail_proc.stderr
 
     bad_mode = subprocess.run(
-        [sys.executable, "-m", "zenci.evaluator", "--split", "dev", "--mode", "agent"],
+        [sys.executable, "-m", "zenci.evaluator", "--split", "dev", "--mode", "unknown"],
         env=env,
         capture_output=True,
         text=True,
