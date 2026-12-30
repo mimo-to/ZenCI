@@ -205,7 +205,7 @@ def test_holdout_manifest_detects_tampering_on_copy(tmp_path: Path) -> None:
         verify_manifest(copy_holdout, copy_manifest, base_dir=tmp_path)
 
 
-@pytest.mark.parametrize("mode", ["agent", "retrieval-ablation"])
+@pytest.mark.parametrize("mode", ["agent", "retrieval-ablation", "triage-bench"])
 def test_holdout_non_oracle_modes_exit_2_before_settings(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
