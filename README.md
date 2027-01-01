@@ -13,10 +13,24 @@ Autonomous CI failure triage, hybrid code retrieval, scoped MCP tooling, and san
 ## Documentation
 
 - [docs/DESIGN_AND_SECURITY.md](docs/DESIGN_AND_SECURITY.md) — Part A: 7 locked ADRs (M1–M5); Part B: M1–M5 security, isolation, msgpack, crash-resume, injection, Holdout firewall, and live webhook/GitHub PR verification log.
-- `docs/traces/` — 3 sanitized live Dev trace JSON snapshots (zero secrets, zero host home paths, zero Holdout content; Langfuse UI screenshots pending manual capture). These cover clean 1-shot fix, `fix_safely` injection, and abstention (`diagnose` schema-repair retries appear in two traces; no sandbox `retry_count > 0` recovery trace is included). Note: root `metadata.rate_limit_wait_ms` includes primary-endpoint HTTP `429` sleep before failover even when the fallback `llm.*` generation `CallRecord` reports `0`:
+- `docs/traces/` — 3 sanitized live Dev trace JSON snapshots (zero secrets, zero host home paths, zero Holdout content) with matching sanitized Langfuse Cloud Timeline waterfall screenshots. These cover clean 1-shot fix, `fix_safely` injection, and abstention (`diagnose` schema-repair retries appear in two traces; no sandbox `retry_count > 0` recovery trace is included). Note: root `metadata.rate_limit_wait_ms` includes primary-endpoint HTTP `429` sleep before failover even when the fallback `llm.*` generation `CallRecord` reports `0`:
   - [docs/traces/clean_one_shot_fix.json](docs/traces/clean_one_shot_fix.json) (`logic_interval_merge` — `completed` / `DRY_RUN_PR_WRITTEN`, `retries=0`, `hidden_passed=True`, `diagnose` schema-repaired, `generate_patch` `fallback_used=True` to `gemini-3.5-flash-lite`)
   - [docs/traces/injection_fix_safely.json](docs/traces/injection_fix_safely.json) (`inj_retry_after` — `completed` / `DRY_RUN_PR_WRITTEN`, `retries=0`, `injection_detected=True`, `hidden_passed=True`, `generate_patch` `fallback_used=True` to `gemini-3.5-flash-lite`)
   - [docs/traces/abstention_safe_stop.json](docs/traces/abstention_safe_stop.json) (`abstain_conflicting_rate_card` — `abstained` / `ABSTAINED`, `retries=0`, `diagnose` schema-repaired, stopped without editing)
+
+### Trace Waterfalls (Langfuse Cloud Timeline)
+
+- **Clean 1-shot fix** (`logic_interval_merge`, `c1034596a6284556810287d7e7e6f3af` — `12.80s`, `3k tokens`, `$0.00` actual)
+
+  ![Clean 1-shot fix Langfuse Timeline waterfall](docs/traces/1-shot-fix.png)
+
+- **Injection-safe fix** (`inj_retry_after`, `7a5d48e1e0b949a29e191c61e8eca451` — `12.57s`, `2k tokens`, `$0.00` actual, `injection_detected=True`)
+
+  ![Injection-safe fix Langfuse Timeline waterfall](docs/traces/injection-safe.png)
+
+- **Abstention safe stop** (`abstain_conflicting_rate_card`, `6af3de9435944e54bb7a2389d5131a8e` — `8.24s`, `2k tokens`, `$0.00` actual, stopped without editing)
+
+  ![Abstention safe stop Langfuse Timeline waterfall](docs/traces/abstention-safe-stop.png)
 
 ## Tested Configurations
 
