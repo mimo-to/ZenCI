@@ -47,7 +47,7 @@ _ZIP_READ_CHUNK_BYTES = 65_536
 _MAX_ERROR_BODY_BYTES = 4_096
 _MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024
 _BOT_NAME = "ZenCI Bot"
-_BOT_EMAIL = "zenci-bot@users.noreply.github.com"
+_BOT_EMAIL = "zenci-bot@localhost.invalid"
 _USER_AGENT = "ZenCI"
 
 

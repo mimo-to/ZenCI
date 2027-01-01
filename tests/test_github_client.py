@@ -594,6 +594,15 @@ async def test_clone_and_idempotent_open_or_reuse_draft_pr(tmp_path: Path) -> No
         ).stdout.splitlines()
         assert changed == ["app.py"]
 
+        author_email = subprocess.run(
+            ["git", "log", "-1", "--format=%ae", "refs/heads/zenci/1234abcd"],
+            cwd=bare,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert author_email == "zenci-bot@localhost.invalid"
+
         git_config_after = (ws / ".git" / "config").read_text(encoding="utf-8")
         assert token not in git_config_after
         assert b64_token not in git_config_after
