@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextvars
 import copy
 import json
@@ -17,6 +18,8 @@ from zenci.config import Settings, parse_extra_headers
 from zenci.schemas import CallRecord
 
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)\S+")
+_BASIC_RE = re.compile(r"(?i)\b(Basic\s+)\S+")
+_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})")
 _PK_LF_RE = re.compile(r"\bpk-lf-[A-Za-z0-9_-]{8,}")
 _SK_LF_RE = re.compile(r"\bsk-lf-[A-Za-z0-9_-]{8,}")
 _SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{8,}")
@@ -82,10 +85,21 @@ def collect_secrets(settings: Settings) -> list[str]:
             f"{prefix.upper()}_EXTRA_HEADERS_JSON",
             secrets,
         )
-    for field_name in ("langfuse_public_key", "langfuse_secret_key"):
+    for field_name in (
+        "langfuse_public_key",
+        "langfuse_secret_key",
+        "zenci_api_key",
+        "github_webhook_secret",
+        "github_token",
+    ):
         val = getattr(settings, field_name, None)
         if val:
             secrets.add(val)
+    if settings.github_token:
+        basic_b64 = base64.b64encode(f"x-access-token:{settings.github_token}".encode()).decode(
+            "ascii"
+        )
+        secrets.add(basic_b64)
     if settings.database_url:
         password: str | None = None
         try:
@@ -112,6 +126,8 @@ def redact_text(text: str, secrets: Sequence[str]) -> str:
     for secret in secrets:
         redacted = redacted.replace(secret, "[REDACTED]")
     redacted = _BEARER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _BASIC_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _GITHUB_TOKEN_RE.sub("[REDACTED]", redacted)
     redacted = _PK_LF_RE.sub("pk-lf-[REDACTED]", redacted)
     redacted = _SK_LF_RE.sub("sk-lf-[REDACTED]", redacted)
     redacted = _SK_KEY_RE.sub("sk-[REDACTED]", redacted)

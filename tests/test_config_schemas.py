@@ -1,6 +1,7 @@
 import uuid
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -1257,3 +1258,253 @@ def test_m4_official_eval_and_triage_bench_schemas() -> None:
         TriageBenchReport(**{**tb_report.model_dump(), "mode": "agent"})
     with pytest.raises(ValidationError):
         TriageBenchTaskResult(**{**tb_task.model_dump(), "ttft_ms": -1.0})
+
+
+_M5_ENV_KEYS = (
+    "ZENCI_API_KEY",
+    "GITHUB_WEBHOOK_SECRET",
+    "GITHUB_TOKEN",
+    "ZENCI_ALLOWED_REPOS",
+    "GITHUB_API_BASE_URL",
+    "GITHUB_GIT_BASE_URL",
+    "ZENCI_DEFAULT_ALLOWLISTED_PATHS",
+    "ZENCI_API_HOST",
+    "ZENCI_PR_MODE",
+    "ZENCI_QUEUE_POLL_INTERVAL_S",
+    "ZENCI_SHUTDOWN_TIMEOUT_S",
+    "ZENCI_API_PORT",
+    "ZENCI_MAX_WEBHOOK_BYTES",
+    "ZENCI_DB_POOL_MAX_SIZE",
+)
+
+
+def _valid_serve_settings(**overrides: Any) -> Settings:
+    base: dict[str, Any] = {
+        "database_url": "postgresql://zenci:pw@127.0.0.1:5432/zenci",
+        "zenci_api_key": "a" * 24,
+        "github_webhook_secret": "w" * 24,
+        "zenci_allowed_repos": "Owner/Repo-One, org/repo_2.py",
+        "embedding_model": "text-embedding-3-small",
+        "embedding_api_key": "emb-key",
+        "triage_primary_base_url": "https://llm.example/v1",
+        "triage_primary_api_key": "triage-key",
+        "triage_primary_model": "triage-model",
+        "patch_primary_base_url": "https://llm.example/v1",
+        "patch_primary_api_key": "patch-key",
+        "patch_primary_model": "patch-model",
+    }
+    base.update(overrides)
+    return Settings(_env_file=None, **base)  # type: ignore[call-arg]
+
+
+def test_m5_config_defaults_blank_normalization_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in (*_M2_ENV_KEYS, *_M3_ENV_KEYS, *_M5_ENV_KEYS):
+        monkeypatch.delenv(key, raising=False)
+
+    settings = load_settings()
+    assert settings.zenci_api_key is None
+    assert settings.github_webhook_secret is None
+    assert settings.github_token is None
+    assert settings.zenci_allowed_repos is None
+    assert settings.github_api_base_url == "https://api.github.com"
+    assert settings.github_git_base_url == "https://github.com"
+    assert settings.zenci_default_allowlisted_paths == "**/*.py"
+    assert settings.zenci_api_host == "127.0.0.1"
+    assert settings.zenci_pr_mode == "dry-run"
+    assert settings.zenci_queue_poll_interval_s == 1.0
+    assert settings.zenci_shutdown_timeout_s == 30.0
+    assert settings.zenci_api_port == 8000
+    assert settings.zenci_max_webhook_bytes == 2_097_152
+    assert settings.zenci_db_pool_max_size == 8
+
+    (tmp_path / ".env").write_text(
+        "ZENCI_API_KEY=   \nGITHUB_WEBHOOK_SECRET=\nGITHUB_TOKEN=  \t \nZENCI_ALLOWED_REPOS=  \n",
+        encoding="utf-8",
+    )
+    loaded = load_settings()
+    assert loaded.zenci_api_key is None
+    assert loaded.github_webhook_secret is None
+    assert loaded.github_token is None
+    assert loaded.zenci_allowed_repos is None
+
+    for field_name in ("zenci_api_port", "zenci_max_webhook_bytes", "zenci_db_pool_max_size"):
+        for bad_bool in (True, False):
+            with pytest.raises(ValidationError):
+                Settings(_env_file=None, **{field_name: bad_bool})  # type: ignore[call-arg]
+
+    for bad_kwargs in (
+        {"zenci_pr_mode": "auto"},
+        {"zenci_queue_poll_interval_s": 0.0},
+        {"zenci_queue_poll_interval_s": float("nan")},
+        {"zenci_shutdown_timeout_s": 0.5},
+        {"zenci_shutdown_timeout_s": float("inf")},
+        {"zenci_api_port": 0},
+        {"zenci_api_port": 65536},
+        {"zenci_max_webhook_bytes": 1023},
+        {"zenci_db_pool_max_size": 1},
+        {"zenci_db_pool_max_size": 33},
+    ):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **bad_kwargs)  # type: ignore[call-arg]
+
+
+def test_m5_env_example_loads_cleanly_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for key in (*_M2_ENV_KEYS, *_M3_ENV_KEYS, *_M5_ENV_KEYS):
+        monkeypatch.delenv(key, raising=False)
+    env_example = Path(__file__).resolve().parents[1] / ".env.example"
+    content = env_example.read_text(encoding="utf-8")
+    for expected in (
+        "ZENCI_API_KEY=",
+        "GITHUB_WEBHOOK_SECRET=",
+        "GITHUB_TOKEN=",
+        "ZENCI_ALLOWED_REPOS=",
+    ):
+        assert expected in content
+    (tmp_path / ".env").write_text(content, encoding="utf-8")
+    loaded = load_settings()
+    assert loaded.zenci_api_key is None
+    assert loaded.zenci_pr_mode == "dry-run"
+
+
+def test_m5_parse_allowed_repos_and_validate_serve_config() -> None:
+    from zenci.config import parse_allowed_repos, validate_serve_config
+
+    assert parse_allowed_repos(None) == frozenset()
+    assert parse_allowed_repos("  ") == frozenset()
+    assert parse_allowed_repos("Owner/Repo, , acme/sub-repo_1.test") == frozenset(
+        {"owner/repo", "acme/sub-repo_1.test"}
+    )
+
+    for bad in (
+        "only-one-part",
+        "a/b/c",
+        "./repo",
+        "../repo",
+        "owner/.",
+        "owner/..",
+        "-owner/repo",
+        "owner/-repo",
+        "owner/repo?x=1",
+        "owner/re po",
+    ):
+        with pytest.raises(ValueError):
+            parse_allowed_repos(bad)
+
+    validate_serve_config(_valid_serve_settings())
+    validate_serve_config(_valid_serve_settings(zenci_pr_mode="live", github_token="ghp_test"))
+
+    for overrides in (
+        {"database_url": None},
+        {"zenci_api_key": None},
+        {"zenci_api_key": "short"},
+        {"github_webhook_secret": None},
+        {"github_webhook_secret": "short"},
+        {"zenci_allowed_repos": None},
+        {"zenci_allowed_repos": "   "},
+        {"zenci_pr_mode": "live", "github_token": None},
+        {"embedding_model": None},
+        {"embedding_api_key": None},
+        {"triage_primary_api_key": None},
+        {"patch_primary_model": None},
+        {"github_api_base_url": "http://127.0.0.1:9999"},
+        {"github_git_base_url": "http://127.0.0.1:9999"},
+    ):
+        with pytest.raises(ValueError):
+            validate_serve_config(_valid_serve_settings(**overrides))
+
+    validate_serve_config(
+        _valid_serve_settings(
+            github_api_base_url="http://127.0.0.1:9999",
+            github_git_base_url="http://127.0.0.1:9999",
+        ),
+        allow_insecure_github_urls=True,
+    )
+
+
+def test_m5_schemas_round_trip_and_decision_alignment() -> None:
+    from zenci.schemas import (
+        AuditEventRecord,
+        HealthResponse,
+        JobRecord,
+        RunDecisionRequest,
+        RunDecisionResponse,
+        RunDetailResponse,
+        WebhookAckResponse,
+    )
+
+    tid = str(uuid.uuid4())
+    now = datetime.now(UTC)
+    job = JobRecord(
+        thread_id=tid,
+        idempotency_key="k" * 64,
+        repo_full_name="acme/demo",
+        head_sha="a" * 40,
+        base_branch="main",
+        workflow_run_id=42,
+        delivery_id="deliv-1",
+        status="paused_hitl",
+        created_at=now,
+        updated_at=now,
+    )
+    assert JobRecord.model_validate_json(job.model_dump_json()) == job
+
+    audit = AuditEventRecord(
+        audit_id=1,
+        thread_id=tid,
+        event_type="HITL_DECISION",
+        payload={"decision": "approve"},
+        trace_url="https://langfuse.example/trace/abc",
+        created_at=now,
+    )
+    assert AuditEventRecord.model_validate_json(audit.model_dump_json()) == audit
+
+    ack = WebhookAckResponse(accepted=True, thread_id=tid, status="queued")
+    assert WebhookAckResponse.model_validate_json(ack.model_dump_json()) == ack
+
+    detail = RunDetailResponse(
+        thread_id=tid,
+        repo_full_name="acme/demo",
+        head_sha="a" * 40,
+        base_branch="main",
+        workflow_run_id=42,
+        status="paused_hitl",
+        injection_detected=True,
+        audit_events=[audit],
+        created_at=now,
+        updated_at=now,
+    )
+    assert RunDetailResponse.model_validate_json(detail.model_dump_json()) == detail
+
+    req = RunDecisionRequest(reviewer_id="  alice  ", comment="x" * 500)
+    assert req.reviewer_id == "alice"
+    for bad_req in (
+        {"reviewer_id": ""},
+        {"reviewer_id": "   "},
+        {"reviewer_id": "a" * 129},
+        {"comment": "x" * 501},
+        {"extra": 1},
+    ):
+        with pytest.raises(ValidationError):
+            RunDecisionRequest(**{**{"reviewer_id": "alice"}, **bad_req})
+
+    resp = RunDecisionResponse(
+        thread_id=tid,
+        decision="approve",
+        idempotent=True,
+        status="completed",
+        terminal_reason="APPROVED_PR_OPENED",
+        draft_pr_url="https://github.com/acme/demo/pull/7",
+        draft_pr_number=7,
+    )
+    assert RunDecisionResponse.model_validate_json(resp.model_dump_json()) == resp
+
+    health = HealthResponse(ok=True, db_ok=True, sandbox_image_ok=True)
+    assert HealthResponse.model_validate_json(health.model_dump_json()) == health
+    with pytest.raises(ValidationError):
+        HealthResponse(ok=True, db_ok=True, sandbox_image_ok=True, secret="nope")  # type: ignore[call-arg]

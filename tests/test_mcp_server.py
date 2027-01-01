@@ -141,6 +141,8 @@ def test_build_mcp_child_env_allowlist_and_secret_stripping() -> None:
     from zenci.mcp_server import _DENIED_ENV_PREFIXES
 
     assert "LANGFUSE_" in _DENIED_ENV_PREFIXES
+    assert "GITHUB_" in _DENIED_ENV_PREFIXES
+    assert "ZENCI_" in _DENIED_ENV_PREFIXES
     source = {
         "PATH": "/usr/bin",
         "HOME": "/home/test",
@@ -161,6 +163,10 @@ def test_build_mcp_child_env_allowlist_and_secret_stripping() -> None:
         "LANGFUSE_SECRET_KEY": "sk-lf-0987654321",
         "LANGFUSE_BASE_URL": "https://cloud.langfuse.com",
         "LANGFUSE_TRACING_ENABLED": "true",
+        "GITHUB_TOKEN": "ghp_secret",
+        "GITHUB_WEBHOOK_SECRET": "wh-secret",
+        "ZENCI_API_KEY": "api-secret",
+        "ZENCI_ALLOWED_REPOS": "acme/demo",
         "POSTGRES_PASSWORD": "pg-secret",
         "UNRELATED_SECRET": "nope",
         "HOME_FUNC": "() { echo pwned; }",

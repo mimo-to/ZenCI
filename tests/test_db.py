@@ -63,6 +63,8 @@ def _valid_health_responses(
     include_pg_trgm: bool = True,
     embedding_type: str = "vector(1536)",
     trgm_rows: list[dict[str, Any]] | None = None,
+    jobs_table: str | None = "jobs",
+    audit_table: str | None = "run_audit_logs",
 ) -> dict[str, list[dict[str, Any]]]:
     exts = [{"extname": "vector", "extversion": vector_version}]
     if include_pg_trgm:
@@ -78,6 +80,8 @@ def _valid_health_responses(
             if trgm_rows is None
             else trgm_rows
         ),
+        "to_regclass('jobs')": [{"jobs_table": jobs_table}],
+        "to_regclass('run_audit_logs')": [{"audit_table": audit_table}],
     }
 
 
@@ -150,6 +154,8 @@ def test_verify_db_ready_catalog_checks_and_read_only_guarantee() -> None:
                     {"indexrelid": 101, "column_name": "file_path"},
                 ]
             ),
+            _valid_health_responses(jobs_table=None),
+            _valid_health_responses(audit_table=None),
         ]
         for responses in cases:
             bad_pool = _FakePool(responses)
@@ -170,7 +176,9 @@ def test_postgres_migrate_idempotent_verify_and_index_plans() -> None:
         await pool.open()
         repo = f"test/s1-{uuid.uuid4().hex[:8]}"
         sha = "deadbeef"
+        job_tid = uuid.uuid4()
         inserted = False
+        job_inserted = False
         try:
             await migrate(pool)
             await migrate(pool)
@@ -253,11 +261,66 @@ def test_postgres_migrate_idempotent_verify_and_index_plans() -> None:
                         )
                         path_plan = "\n".join(row["QUERY PLAN"] for row in await cur.fetchall())
                         assert "idx_code_chunks_file_path_trgm_gin" in path_plan
+
+                async with conn.cursor() as cur:
+                    with pytest.raises(psycopg.errors.CheckViolation):
+                        await cur.execute(
+                            """
+                            INSERT INTO jobs (
+                                thread_id, idempotency_key, repo_full_name, head_sha,
+                                base_branch, workflow_run_id, status
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (uuid.uuid4(), uuid.uuid4().hex, repo, sha, "main", 1, "bad_status"),
+                        )
+
+                    await cur.execute(
+                        """
+                        INSERT INTO jobs (
+                            thread_id, idempotency_key, repo_full_name, head_sha,
+                            base_branch, workflow_run_id, status
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (job_tid, uuid.uuid4().hex, repo, sha, "main", 1, "queued"),
+                    )
+                    job_inserted = True
+
+                    with pytest.raises(psycopg.errors.CheckViolation):
+                        await cur.execute(
+                            """
+                            INSERT INTO run_audit_logs (thread_id, event_type, payload)
+                            VALUES (%s, %s, '{}'::jsonb)
+                            """,
+                            (job_tid, "INVALID_EVENT"),
+                        )
+
+                    await cur.execute(
+                        """
+                        INSERT INTO run_audit_logs (thread_id, event_type, payload)
+                        VALUES (%s, %s, %s::jsonb)
+                        """,
+                        (job_tid, "INJECTION_ALERT", '{"ok": true}'),
+                    )
+
+                    with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                        await cur.execute(
+                            "DELETE FROM jobs WHERE thread_id = %s",
+                            (job_tid,),
+                        )
         finally:
             try:
-                if inserted:
-                    async with pool.connection() as conn:
-                        async with conn.cursor() as cur:
+                async with pool.connection() as conn:
+                    async with conn.cursor() as cur:
+                        if job_inserted:
+                            await cur.execute(
+                                "DELETE FROM run_audit_logs WHERE thread_id = %s",
+                                (job_tid,),
+                            )
+                            await cur.execute(
+                                "DELETE FROM jobs WHERE thread_id = %s",
+                                (job_tid,),
+                            )
+                        if inserted:
                             await cur.execute(
                                 "DELETE FROM code_chunks WHERE repo_full_name = %s",
                                 (repo,),

@@ -1,7 +1,7 @@
 import re
 import uuid
 from datetime import datetime, timedelta
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -482,3 +482,128 @@ class TriageBenchReport(_StrictModel):
     total_paid_equiv_usd: float = Field(ge=0.0, allow_inf_nan=False)
     total_rate_limit_wait_ms: int = Field(ge=0)
     tasks: list[TriageBenchTaskResult]
+
+
+JobStatus = Literal["queued", "running", "paused_hitl", "completed", "abstained", "failed"]
+AuditEventType = Literal[
+    "SECURITY_VIOLATION",
+    "INJECTION_ALERT",
+    "HITL_DECISION",
+    "BUDGET_EXCEEDED",
+    "PR_OPENED",
+]
+
+
+class JobRecord(_StrictModel):
+    thread_id: str
+    idempotency_key: str = Field(min_length=1)
+    repo_full_name: str = Field(min_length=1)
+    head_sha: str = Field(min_length=1)
+    base_branch: str = Field(min_length=1)
+    workflow_run_id: int = Field(ge=1)
+    delivery_id: str | None = None
+    status: JobStatus
+    branch_name: str | None = None
+    draft_pr_url: str | None = None
+    draft_pr_number: int | None = None
+    terminal_reason: str | None = None
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+    @field_validator("thread_id")
+    @classmethod
+    def _validate_uuid4(cls, value: str) -> str:
+        return _validate_uuid4_str(value)
+
+
+class AuditEventRecord(_StrictModel):
+    audit_id: int = Field(ge=1)
+    thread_id: str
+    event_type: AuditEventType
+    payload: dict[str, Any] = Field(default_factory=dict)
+    trace_url: str | None = None
+    created_at: datetime
+
+    @field_validator("thread_id")
+    @classmethod
+    def _validate_uuid4(cls, value: str) -> str:
+        return _validate_uuid4_str(value)
+
+
+class WebhookAckResponse(_StrictModel):
+    accepted: bool
+    ignored: bool = False
+    duplicate: bool = False
+    thread_id: str | None = None
+    status: JobStatus | None = None
+    reason: str | None = None
+
+
+class RunDetailResponse(_StrictModel):
+    thread_id: str
+    repo_full_name: str
+    head_sha: str
+    base_branch: str
+    workflow_run_id: int = Field(ge=1)
+    status: JobStatus
+    terminal_reason: str | None = None
+    branch_name: str | None = None
+    draft_pr_url: str | None = None
+    draft_pr_number: int | None = None
+    unified_diff: str | None = None
+    fix_summary: str | None = None
+    risk_notes: str | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    injection_detected: bool = False
+    retry_count: int = Field(default=0, ge=0)
+    cost_ledger: RunCostLedger | None = None
+    trace_url: str | None = None
+    human_decision: HITLApprovalDecision | None = None
+    audit_events: list[AuditEventRecord] = Field(default_factory=list)
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    @field_validator("thread_id")
+    @classmethod
+    def _validate_uuid4(cls, value: str) -> str:
+        return _validate_uuid4_str(value)
+
+
+class RunDecisionRequest(_StrictModel):
+    reviewer_id: str = Field(min_length=1, max_length=128)
+    comment: str | None = Field(default=None, max_length=500)
+
+    @field_validator("reviewer_id")
+    @classmethod
+    def _validate_reviewer_id(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("reviewer_id must be non-empty")
+        return stripped
+
+
+class RunDecisionResponse(_StrictModel):
+    thread_id: str
+    decision: Literal["approve", "reject"]
+    idempotent: bool = False
+    status: JobStatus
+    terminal_reason: str | None = None
+    branch_name: str | None = None
+    draft_pr_url: str | None = None
+    draft_pr_number: int | None = None
+    trace_url: str | None = None
+
+    @field_validator("thread_id")
+    @classmethod
+    def _validate_uuid4(cls, value: str) -> str:
+        return _validate_uuid4_str(value)
+
+
+class HealthResponse(_StrictModel):
+    ok: bool
+    db_ok: bool
+    sandbox_image_ok: bool

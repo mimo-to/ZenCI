@@ -432,3 +432,43 @@ def test_current_trace_resets_after_exception_and_suspend_trace() -> None:
             assert current_trace() is trace
             raise RuntimeError("boom")
     assert current_trace() is None
+
+
+def test_collect_secrets_and_redact_text_m5_credentials() -> None:
+    import base64
+
+    from zenci.observability import collect_secrets, redact_text
+
+    gh_tok = "ghp_ExampleSecretTokenValue1234567890"
+    basic_b64 = base64.b64encode(f"x-access-token:{gh_tok}".encode()).decode("ascii")
+    settings = _settings(
+        zenci_api_key="zenci-api-secret-value-1234",
+        github_webhook_secret="gh-webhook-secret-value-5678",
+        github_token=gh_tok,
+    )
+    secrets = collect_secrets(settings)
+    for expected in (
+        "zenci-api-secret-value-1234",
+        "gh-webhook-secret-value-5678",
+        gh_tok,
+        basic_b64,
+    ):
+        assert expected in secrets
+
+    pat = "github_pat_11ABCDEFG_0123456789abcdef"
+    raw = (
+        f"api=zenci-api-secret-value-1234 wh=gh-webhook-secret-value-5678 "
+        f"tok={gh_tok} b64={basic_b64} "
+        f"hdr='Authorization: Basic dXNlcjpwYXNz' pat={pat}"
+    )
+    scrubbed = redact_text(raw, secrets)
+    for forbidden in (
+        "zenci-api-secret-value-1234",
+        "gh-webhook-secret-value-5678",
+        gh_tok,
+        basic_b64,
+        "dXNlcjpwYXNz",
+        pat,
+    ):
+        assert forbidden not in scrubbed
+    assert "Basic [REDACTED]" in scrubbed

@@ -45,6 +45,51 @@ _MIGRATION_STATEMENTS = (
     "ON code_chunks USING gin (file_path gin_trgm_ops)",
     "CREATE INDEX IF NOT EXISTS idx_code_chunks_repo_commit "
     "ON code_chunks (repo_full_name, commit_sha)",
+    """
+    CREATE TABLE IF NOT EXISTS jobs (
+        thread_id UUID PRIMARY KEY,
+        idempotency_key TEXT UNIQUE NOT NULL,
+        repo_full_name TEXT NOT NULL,
+        head_sha TEXT NOT NULL,
+        base_branch TEXT NOT NULL,
+        workflow_run_id BIGINT NOT NULL,
+        delivery_id TEXT,
+        status TEXT NOT NULL CHECK (
+            status IN ('queued', 'running', 'paused_hitl', 'completed', 'abstained', 'failed')
+        ),
+        branch_name TEXT,
+        draft_pr_url TEXT,
+        draft_pr_number INTEGER,
+        terminal_reason TEXT,
+        error_message TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        started_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_jobs_status_created_at ON jobs (status, created_at)",
+    """
+    CREATE TABLE IF NOT EXISTS run_audit_logs (
+        audit_id BIGSERIAL PRIMARY KEY,
+        thread_id UUID NOT NULL REFERENCES jobs(thread_id) ON DELETE RESTRICT,
+        event_type TEXT NOT NULL CHECK (
+            event_type IN (
+                'SECURITY_VIOLATION',
+                'INJECTION_ALERT',
+                'HITL_DECISION',
+                'BUDGET_EXCEEDED',
+                'PR_OPENED'
+            )
+        ),
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        trace_url TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_run_audit_logs_thread_created "
+    "ON run_audit_logs (thread_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_run_audit_logs_event_type ON run_audit_logs (event_type)",
 )
 
 
@@ -158,6 +203,16 @@ async def verify_db_ready(pool: AsyncConnectionPool[Any]) -> DbHealth:
                 """
             )
             rows = await cur.fetchall()
+
+            await cur.execute("SELECT to_regclass('jobs') AS jobs_table")
+            jobs_row = await cur.fetchone()
+            if jobs_row is None or jobs_row["jobs_table"] is None:
+                raise RuntimeError("required table 'jobs' does not exist")
+
+            await cur.execute("SELECT to_regclass('run_audit_logs') AS audit_table")
+            audit_row = await cur.fetchone()
+            if audit_row is None or audit_row["audit_table"] is None:
+                raise RuntimeError("required table 'run_audit_logs' does not exist")
 
     col_to_index_oids: dict[str, set[int]] = {}
     for row in rows:
