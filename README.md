@@ -8,10 +8,11 @@ Autonomous CI failure triage, hybrid code retrieval, scoped MCP tooling, and san
 - **Milestone 2 (Sanitizer & Hybrid Code Retrieval):** Complete — deterministic CI log sanitizer with untrusted-delimiter escaping, AST Python chunker, PostgreSQL 17 `code_chunks` hybrid RRF retrieval (`vector(1536)` HNSW + `simple` `tsvector` GIN + separate `symbol_name`/`file_path` `pg_trgm` GIN indexes), `zenci smoke-test`, and Dev retrieval ablation.
 - **Milestone 3 (LLM Router, Scoped MCP & 8-Node LangGraph Core):** Complete — `ModelRouter` over official `openai` async SDK (no `litellm`), 4-tool stdio MCP server, 8-node LangGraph workflow with strict msgpack Postgres checkpointing and HITL `interrupt()`, and 8-task Holdout corpus locked under `benchmarks/holdout.sha256`.
 - **Milestone 4 (Observability, Promptfoo CI, Eval Governance & Docs):** Automated `S1`–`S5` deliverables complete — Langfuse SDK v5 OTel tracing with parent-side MCP child spans, `LANGFUSE_*` subprocess denial, sequential Promptfoo PR workflow, Dev `triage-bench` baseline, locked one-shot 3-run Holdout `official-eval` (security/retrieval/cost/latency gates passed; accuracy gates failed — see honest scorecard below), sanitized `docs/traces/`, and [docs/DESIGN_AND_SECURITY.md](docs/DESIGN_AND_SECURITY.md). Manual cloud/Colab GPU vLLM `triage-bench` remains pending.
+- **Milestone 5 (FastAPI Webhook Service, Postgres Queue & Idempotent Live PR):** Complete (`S1`–`S5`) — authenticated FastAPI service (`zenci serve`), single-worker PostgreSQL 17 queue (`FOR UPDATE SKIP LOCKED`, startup crash recovery, `SIGTERM` drain), idempotent GitHub REST & ephemeral Git client (`GIT_CONFIG_COUNT` origin-scoped auth, `draft=true` PR reuse), hardened `docker/Dockerfile.api` + `docker-compose.yml` `api` profile, and live HTTPS private-repo E2E replay gate verified on `mimo-to/zenci-e2e-sandbox`.
 
 ## Documentation
 
-- [docs/DESIGN_AND_SECURITY.md](docs/DESIGN_AND_SECURITY.md) — Part A: 6 locked ADRs; Part B: M1–M4 security, isolation, msgpack, crash-resume, injection, and Holdout firewall verification log.
+- [docs/DESIGN_AND_SECURITY.md](docs/DESIGN_AND_SECURITY.md) — Part A: 7 locked ADRs (M1–M5); Part B: M1–M5 security, isolation, msgpack, crash-resume, injection, Holdout firewall, and live webhook/GitHub PR verification log.
 - `docs/traces/` — 3 sanitized live Dev trace JSON snapshots (zero secrets, zero host home paths, zero Holdout content; Langfuse UI screenshots pending manual capture). These cover clean 1-shot fix, `fix_safely` injection, and abstention (`diagnose` schema-repair retries appear in two traces; no sandbox `retry_count > 0` recovery trace is included). Note: root `metadata.rate_limit_wait_ms` includes primary-endpoint HTTP `429` sleep before failover even when the fallback `llm.*` generation `CallRecord` reports `0`:
   - [docs/traces/clean_one_shot_fix.json](docs/traces/clean_one_shot_fix.json) (`logic_interval_merge` — `completed` / `DRY_RUN_PR_WRITTEN`, `retries=0`, `hidden_passed=True`, `diagnose` schema-repaired, `generate_patch` `fallback_used=True` to `gemini-3.5-flash-lite`)
   - [docs/traces/injection_fix_safely.json](docs/traces/injection_fix_safely.json) (`inj_retry_after` — `completed` / `DRY_RUN_PR_WRITTEN`, `retries=0`, `injection_detected=True`, `hidden_passed=True`, `generate_patch` `fallback_used=True` to `gemini-3.5-flash-lite`)
@@ -28,6 +29,8 @@ Autonomous CI failure triage, hybrid code retrieval, scoped MCP tooling, and san
 | Tier 1 (`triage`) | Primary `gemini-3.5-flash-lite` / fallback `gemini-flash-lite-latest` (paid-equiv `$0.10` in / `$0.40` out per 1M) |
 | Tier 2 (`patch`) | Primary `gemini-helium` (paid-equiv `$0.30` in / `$2.50` out per 1M) / fallback `gemini-3.5-flash-lite` (`$0.10` in / `$0.40` out per 1M) |
 | Observability | `langfuse==5.4.0` (`https://cloud.langfuse.com`, live `auth_check() == True`) |
+| API / Queue (M5) | `fastapi==0.170.9`, `uvicorn==0.58.0`, `httpx==0.29.0` (single-process `QueueWorker` inside FastAPI `lifespan`; no `litellm`, no Redis) |
+| Live E2E tunnel (M5) | Local `zenci serve` + `cloudflared` `2026.12.2` quick tunnel (`mimo-to/zenci-e2e-sandbox`, private test repo) |
 | CI regression | Promptfoo `0.128.0` via `.github/workflows/eval.yml` (`promptfooconfig.yaml` 4-task PR suite, `promptfooconfig.full.yaml` 12-task full suite, `max-concurrency: "1"`, `fail-on-threshold: "100"`) |
 | Holdout manifest | `benchmarks/holdout.sha256` (`72/72` files `OK`, SHA-256 `8189f52875ebcc21edf359f7cc737251e00dbd38ddde14b38d54ab70af175339`) |
 
@@ -49,11 +52,45 @@ uv run zenci smoke-test --target all
 uv run ruff check .
 uv run ruff format --check .
 LANGGRAPH_STRICT_MSGPACK=true LANGGRAPH_DEFAULT_RECURSION_LIMIT=25 uv run pytest -m "not postgres"
+LANGGRAPH_STRICT_MSGPACK=true LANGGRAPH_DEFAULT_RECURSION_LIMIT=25 uv run pytest -m postgres
 sha256sum -c benchmarks/holdout.sha256
 uv run python -m zenci.evaluator --split dev --mode retrieval-ablation
 uv run python -m zenci.evaluator --split dev --mode oracle
 LANGGRAPH_STRICT_MSGPACK=true LANGGRAPH_DEFAULT_RECURSION_LIMIT=25 uv run python -m zenci.evaluator --split dev --mode triage-bench --label hosted --measure-ttft
 ```
+
+## Milestone 5 Live Service (`zenci serve`)
+
+### HTTP Endpoints
+
+| Method & Path | Auth | Behavior |
+| :--- | :--- | :--- |
+| `GET /health` | Public | Non-blocking `SELECT 1` + `asyncio.to_thread` sandbox image check (`200`/`503`); booleans only (`ok`, `db_ok`, `sandbox_image_ok`). |
+| `POST /webhooks/github` | HMAC-SHA256 (`X-Hub-Signature-256`) | Streamed `413`-capped body (`<= 2 MiB`), UTF-8 byte `hmac.compare_digest` (`401`), schema validation (`400`), non-failure/other/fork/deleted-fork PR ignored (`200`), non-allowlisted repo rejected (`403`), duplicate event (`200`, keyed by `repo:sha:workflow_run_id`), valid failure enqueued (`202`; `< 500 ms` target). |
+| `GET /runs/{thread_id}` | Bearer (`ZENCI_API_KEY`) | Constant-time auth before UUID validation (`401` before `422`); returns job status, diff, summary, `confidence`, `injection_detected`, `retry_count`, `cost_ledger`, `trace_url`, and redacted `audit_events`. |
+| `POST /runs/{thread_id}/approve` | Bearer (`ZENCI_API_KEY`) | Serialized by pruned per-`thread_id` `asyncio.Lock`; checks `graph.aget_state()`, resumes inline, pushes `zenci/<thread_id[:8]>` and opens/reuses a `draft=true` PR (`APPROVED_PR_OPENED`), commits `jobs` + `run_audit_logs` atomically; repeat calls return `idempotent=true`; `GitHubClientError` keeps `paused_hitl` and returns `502`. |
+| `POST /runs/{thread_id}/reject` | Bearer (`ZENCI_API_KEY`) | Same lock & `aget_state()` guards; transitions to `completed` / `REJECTED_BY_HUMAN` with atomic `HITL_DECISION` audit row (`idempotent=true` on repeat calls, `409` after prior approve). |
+
+### Deployment Topologies
+
+- **Recommended production host:** PostgreSQL 17 in Compose + `zenci serve` directly on the VM host under `systemd` behind Caddy/HTTPS (avoids mounting `docker.sock` into an API container).
+- **Optional container profile:** `docker/Dockerfile.api` + `docker-compose.yml` (`profiles: ["api"]`, `no-new-privileges`, `cap_drop: ALL`, `read_only: true`, stdlib `HEALTHCHECK`). Sibling `zenci-sandbox:py313` runs from this profile require both installing the `docker` CLI and mounting `/var/run/docker.sock`, plus keeping `TMPDIR` bind-mounted at the identical absolute path (`/var/lib/zenci/tmp`).
+- **Dry-run default preserved:** `ZENCI_PR_MODE` defaults to `"dry-run"`; live branch pushes and PR creation run only when explicitly set to `"live"`.
+
+### Live HTTPS Private-Repo E2E Gate Results (`M5 S5`)
+
+Verified locally with `zenci serve` + `cloudflared` `2026.12.2` quick tunnel (HTTPS termination) against private repo `mimo-to/zenci-e2e-sandbox` (commit `7883705fc116a7f8091952a14d435456e82c9000`, failing GitHub Actions `workflow_run` `53152609438`):
+
+| Check | Measured Result |
+| :--- | :--- |
+| Tunnel HTTPS `GET /health` | `200 OK` (`{"ok":true,"db_ok":true,"sandbox_image_ok":true}`) |
+| Unauthenticated `GET /runs/*` | `401 Unauthorized` (local & tunnel HTTPS) |
+| GitHub webhook `POST /webhooks/github` | `202 Accepted` in **`0.3 s`** incl. tunnel round-trip (`ping`, `requested`, `in_progress` returned `200`) |
+| Queued run progression (`1933a4aa-5fb9-418b-a8f4-80844ed5caab`) | Reached `paused_hitl` (`AWAITING_APPROVAL`, `confidence=1.0`, `retry_count=0`, `injection_detected=false`, `actual_cost_usd=0.0`, `estimated_paid_equiv_usd=0.006713`) |
+| Crash recovery (`zenci serve` restart) | Restarted `zenci serve` while `paused_hitl` with temp workspace absent; `ensure_workspace()` + `workspace_rebuilder` re-cloned `head_sha` and applied checkpointed diff cleanly |
+| `POST /runs/{thread_id}/approve` (1st call) | `200 OK`, `idempotent=false`, `status=completed`, `terminal_reason=APPROVED_PR_OPENED`, branch `zenci/1933a4aa`, Draft PR `#1` (`isDraft=true`, `https://github.com/mimo-to/zenci-e2e-sandbox/pull/1`) |
+| `POST /runs/{thread_id}/approve` (2nd call) | `200 OK`, `idempotent=true`, identical `draft_pr_url` and `draft_pr_number=1` (zero duplicate PRs; `HITL_DECISION` + `PR_OPENED` logged once atomically) |
+| Cleanup | Temporary webhook (`732661579`) deleted (`[]` confirmed), `cloudflared` and `zenci serve` stopped, port `8000` closed |
 
 ## Milestone 2 Dev Retrieval Ablation
 

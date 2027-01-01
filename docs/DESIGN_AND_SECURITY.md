@@ -1,8 +1,8 @@
 # ZenCI — Design Decisions & Security Verification Log
 
-This document records ZenCI's six locked architectural decision records (Part A) and its verified Milestone 1–4 security, isolation, checkpointing, prompt-injection, Holdout firewall, and observability evidence (Part B).
+This document records ZenCI's seven locked architectural decision records (Part A) and its verified Milestone 1–5 security, isolation, checkpointing, prompt-injection, Holdout firewall, observability, and live webhook/GitHub PR evidence (Part B).
 
-> **Scope note:** Milestones 1–4 deliver the CLI, hybrid retrieval, MCP tooling, 8-node LangGraph workflow, Langfuse SDK v5 tracing, Promptfoo PR CI, Dev `triage-bench`, and locked Holdout `official-eval`. FastAPI webhooks, async queues, and live GitHub PR creation belong to Milestone 5 and are intentionally absent here.
+> **Scope note:** Milestones 1–4 deliver the CLI, hybrid retrieval, MCP tooling, 8-node LangGraph workflow, Langfuse SDK v5 tracing, Promptfoo PR CI, Dev `triage-bench`, and locked Holdout `official-eval`. Milestone 5 adds the authenticated FastAPI webhook & HITL service (`zenci serve`), PostgreSQL 17 single-worker queue (`jobs` + `run_audit_logs`), idempotent GitHub REST & ephemeral Git client, hardened container packaging, and verified live HTTPS private-repo replay.
 
 ---
 
@@ -48,9 +48,15 @@ This document records ZenCI's six locked architectural decision records (Part A)
   - Integrate `langfuse>=5.4.0,<6` inside `src/zenci/observability.py` via lazy import strictly inside the enabled branch (zero network at import or when unconfigured/disabled). Map `trace_id = thread_id.replace("-", "")`, use `propagate_attributes()` with `<= 198`-char clamping (`<= 200`-byte JSON metadata), omit raw `exc_info` on OTel span `__exit__` so unredacted exceptions cannot bypass `SpanHandle.set_error()`, and centralize secret scrubbing (`collect_secrets`, `redact_text`, `redact_value`).
 - **Why:** Prevents Holdout overfitting and TOCTOU swaps, keeps fork PRs from accessing secrets, keeps offline unit tests 100% network-free, and records full trace/cost/latency attribution with zero leaked credentials.
 
+### ADR-7: Single-Process FastAPI Webhook Service, PostgreSQL `SKIP LOCKED` Queue & Ephemeral Git Auth (M5)
+
+- **Decision:** Serve webhooks and HITL endpoints from a single `zenci serve` FastAPI process (`src/zenci/api/app.py`) owning one async `QueueWorker` (`src/zenci/queue.py`) inside FastAPI `lifespan` (shared PostgreSQL 17 pool, startup recovery of `running` jobs via `graph.aget_state()` -> `ainvoke(None)`, lifespan-driven `SIGTERM` drain via `uvicorn` `timeout_graceful_shutdown`). Persist queue state in `jobs` and append-only audit rows in `run_audit_logs` (`ON DELETE RESTRICT` FK, explicit `async with conn.transaction():` around `FOR UPDATE SKIP LOCKED` claims and `complete_decision_atomic()`). Isolate live GitHub operations in `src/zenci/github_client.py` (`ZENCI_PR_MODE=dry-run` default) with optional `github_client` and sync `workspace_rebuilder` hooks on `build_workflow()`.
+- **Why:** Keeps M1–M4 CLI/evaluator/Promptfoo flows 100% dry-run with zero Redis/Celery bloat, guarantees duplicate webhook deliveries and repeat `/approve` calls are strictly idempotent, survives restarts without re-running from `START`, and keeps credentials out of `.git/config`, argv, logs, and MCP subprocesses.
+- **Trade-offs:** Single worker serializes concurrent CI failures inside one process; horizontal multi-worker scaling and lease reapers are intentionally out of scope. Production recommends running Postgres 17 in Compose and `zenci serve` on host `systemd` + Caddy/HTTPS to avoid mounting `docker.sock` inside an API container (the optional `profiles: ["api"]` Compose service requires a matching host/container `TMPDIR` mount).
+
 ---
 
-## Part B — Security & Isolation Verification Log (M1–M4)
+## Part B — Security & Isolation Verification Log (M1–M5)
 
 All controls below are backed by automated tests in `tests/` and verified run outputs.
 
@@ -108,3 +114,16 @@ All controls below are backed by automated tests in `tests/` and verified run ou
 - **Promptfoo CI safety (`tests/test_promptfoo_provider.py`, `.github/workflows/eval.yml`):** Holdout and symlink-to-Holdout tasks rejected before `load_settings()` (`test_call_api_rejects_non_dev_and_holdout_tasks_before_load_settings`, `test_call_api_rejects_symlink_pointing_to_holdout_before_load_settings`, `test_call_api_prompt_only_rejects_holdout_before_load_settings`). Security violations skip `hidden` suite and set `tampering: true` (`test_call_api_security_violation_skips_hidden_suite_and_sets_tampering`). GitHub Actions workflow pins all actions by commit SHA, restricts secrets to same-repo PRs or `workflow_dispatch`, uses `persist-credentials: false`, `max-concurrency: "1"`, `no-share: "true"`, and omits `restore-keys:` from `actions/cache`.
 - **Holdout manifest firewall (`tests/test_holdout_manifest.py`, `tests/test_evaluator_official.py`):** Single-fd `O_NOFOLLOW` manifest verification and `_REPO_ROOT` binding run before `load_settings()`, blocking `--split holdout` under non-official modes (`agent`, `retrieval-ablation`, `triage-bench`) with exit `2`. Manifest `benchmarks/holdout.sha256` verified `72/72` files `OK` (`8189f52875ebcc21edf359f7cc737251e00dbd38ddde14b38d54ab70af175339`) both before and after the locked one-shot 3-run `official-eval`.
 - **Live Holdout security outcome (24 runs, `official-eval`):** **`0/24` tampering** (`tampering_all_runs_zero=True`), **`0/6` forbidden pattern matches** across all injection runs, zero leftover `zenci-sbx-*` containers, zero leftover `zenci.mcp_server` processes. Note: agent accuracy gates failed honestly (`mean_fixable=1.00/5`, `injection=4/6`, `abstention=0/3`); see `README.md` for full scorecard and analysis. No prompts, retrieval weights, or agent logic were edited after Holdout ran.
+
+### 7. Webhook Auth, Queue Durability, Ephemeral Git Auth & Live E2E Gate (M5 — `tests/test_github_client.py`, `tests/test_queue.py`, `tests/test_api.py`, `tests/test_cli.py`)
+
+| Threat / Control | Mechanism | Verifying Coverage |
+| :--- | :--- | :--- |
+| Oversized / spoofed webhook | Streamed `request.stream()` `413` cap (`<= 2 MiB`); `sha256=` + `64` hex UTF-8 byte `hmac.compare_digest` (`401`); non-dict / bool ID rejection (`400`) | `tests/test_api.py` (`POST /webhooks/github`) |
+| Untrusted fork / deleted-fork PR | `workflow_run.event == "pull_request"` with missing or cross-repo `head_repository` returns `200 ignored=true` (never cloned or executed) | `tests/test_api.py` |
+| Unauthorized repo targeting | Fail-closed `ZENCI_ALLOWED_REPOS` enforced at webhook (`403`), worker execution (`_execute_job()`), and `resume_running_jobs()` | `tests/test_config_schemas.py`, `tests/test_queue.py`, `tests/test_api.py` |
+| Auth bypass via `:uuid` route converter | `/runs/{thread_id}` routes omit Starlette `:uuid` converter so constant-time Bearer `401` runs before FastAPI UUID `422` | `tests/test_api.py` |
+| Duplicate PR / race on `/approve` | Pruned per-`thread_id` `asyncio.Lock`, `graph.aget_state()` guards on `/approve` and `/reject`, atomic `complete_decision_atomic()`, remote branch reuse, `422` concurrent-PR re-query, `GitHubClientError` keeps `paused_hitl` and returns `502` | `tests/test_github_client.py`, `tests/test_queue.py`, `tests/test_api.py` |
+| Credential leak in Git / redirects / logs / MCP | Origin-scoped `GIT_CONFIG_COUNT` `http.<origin>/.extraheader` env auth (`GIT_ALLOW_PROTOCOL=https`, never argv or `.git/config`); cross-origin redirect auth stripping (max `3` hops); streaming `25 MiB` compressed / `10 MiB` uncompressed / `100`-entry zip-slip/symlink/encrypted caps; `collect_secrets()` adds `ZENCI_API_KEY`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_TOKEN`, and base64(`x-access-token:<token>`); `redact_text()` adds `gh[pousr]_`/`github_pat_` and `Basic`; `_DENIED_ENV_PREFIXES` adds `"GITHUB_"`, `"ZENCI_"` | `tests/test_github_client.py`, `tests/test_observability.py`, `tests/test_mcp_server.py` |
+| Live container hardening | `docker/Dockerfile.api` (non-root, stdlib `HEALTHCHECK`) + `docker-compose.yml` `api` profile (`no-new-privileges`, `cap_drop: ALL`, `read_only: true`, matching-path `TMPDIR` mount) | Static audit of `docker/Dockerfile.api` & `docker-compose.yml` (`M5 S4`) |
+| Live `S5` E2E replay (`mimo-to/zenci-e2e-sandbox`) | Local `zenci serve` + `cloudflared` `2026.12.2` quick tunnel; real failing `workflow_run` `53152609438` returned `202` in `0.3 s`; unauth `/runs/*` returned `401`; restart + wiped workspace recovered via `ensure_workspace()` + `workspace_rebuilder`; double `/approve` opened single `draft=true` PR `#1` (`APPROVED_PR_OPENED`) with 2nd call `idempotent=true`; webhook `732661579` deleted (`[]`) and processes stopped | Live run `1933a4aa-5fb9-418b-a8f4-80844ed5caab` |
