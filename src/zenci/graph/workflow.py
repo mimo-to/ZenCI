@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import json
 import logging
@@ -259,7 +260,12 @@ def track_rebuilt_workspaces() -> Iterator[None]:
                     _logger.warning("Failed to remove rebuilt workspace dir %s", outer_dir)
 
 
-def ensure_workspace(state: Mapping[str, Any], *, apply_diff: bool = False) -> tuple[str, str]:
+def ensure_workspace(
+    state: Mapping[str, Any],
+    *,
+    apply_diff: bool = False,
+    workspace_rebuilder: Callable[[Mapping[str, Any]], tuple[Path, Path]] | None = None,
+) -> tuple[str, str]:
     ws_raw = state.get("workspace_path") or ""
     snap_raw = state.get("clean_snapshot_path") or ""
     git_dir = Path(ws_raw) / ".git" if ws_raw else None
@@ -273,27 +279,31 @@ def ensure_workspace(state: Mapping[str, Any], *, apply_diff: bool = False) -> t
     if ws_intact and snap_intact:
         return ws_raw, snap_raw
 
-    repo_source_raw = state.get("repo_source_dir") or ""
-    if not _is_intact_dir(repo_source_raw):
-        raise RuntimeError(f"repo_source_dir does not exist or is invalid: {repo_source_raw!r}")
+    env = _git_env()
+    if workspace_rebuilder is not None:
+        outer_tmp, ws = workspace_rebuilder(state)
+    else:
+        repo_source_raw = state.get("repo_source_dir") or ""
+        if not _is_intact_dir(repo_source_raw):
+            raise RuntimeError(f"repo_source_dir does not exist or is invalid: {repo_source_raw!r}")
+        outer_tmp = Path(tempfile.mkdtemp(prefix="zenci-"))
+        ws = outer_tmp / "workspace"
 
-    outer_tmp = Path(tempfile.mkdtemp(prefix="zenci-"))
     try:
         os.chmod(outer_tmp, 0o700)
-        ws = outer_tmp / "workspace"
         snap = outer_tmp / "snapshot"
-        _copy_tree_no_symlinks(Path(repo_source_raw), ws)
-        env = _git_env()
-        env["GIT_AUTHOR_DATE"] = _PINNED_GIT_DATE
-        env["GIT_COMMITTER_DATE"] = _PINNED_GIT_DATE
-        _run_git(ws, ("git", "init", "-b", "main"), env)
-        _run_git(ws, ("git", "add", "-A"), env)
-        _run_git(ws, _GIT_COMMIT_CMD, env)
+        if workspace_rebuilder is None:
+            _copy_tree_no_symlinks(Path(state["repo_source_dir"]), ws)
+            env["GIT_AUTHOR_DATE"] = _PINNED_GIT_DATE
+            env["GIT_COMMITTER_DATE"] = _PINNED_GIT_DATE
+            _run_git(ws, ("git", "init", "-b", "main"), env)
+            _run_git(ws, ("git", "add", "-A"), env)
+            _run_git(ws, _GIT_COMMIT_CMD, env)
 
-        expected_sha = state.get("commit_sha") or ""
-        head_sha = _run_git(ws, ("git", "rev-parse", "HEAD"), env)
-        if expected_sha and head_sha != expected_sha:
-            raise RuntimeError(f"rebuilt HEAD {head_sha} != expected commit_sha {expected_sha}")
+            expected_sha = state.get("commit_sha") or ""
+            head_sha = _run_git(ws, ("git", "rev-parse", "HEAD"), env)
+            if expected_sha and head_sha != expected_sha:
+                raise RuntimeError(f"rebuilt HEAD {head_sha} != expected commit_sha {expected_sha}")
 
         capture_snapshot(ws, snap)
 
@@ -323,12 +333,7 @@ def _scan_forbidden_patterns(patterns: Sequence[str], *texts: str) -> list[str]:
     return hits
 
 
-def _write_dry_run_pr(state: Mapping[str, Any], out_root: Path) -> Path:
-    thread_id = state["thread_id"]
-    branch = f"zenci/{thread_id[:8]}"
-    out_dir = out_root / thread_id[:8]
-    out_dir.mkdir(parents=True, exist_ok=True)
-
+def _build_pr_body(state: Mapping[str, Any], branch: str) -> str:
     proposal: PatchProposal | None = state.get("patch_proposal")
     diagnosis: DiagnosisResult | None = state.get("diagnosis")
     decision: HITLApprovalDecision | None = state.get("human_decision")
@@ -336,6 +341,39 @@ def _write_dry_run_pr(state: Mapping[str, Any], out_root: Path) -> Path:
 
     fix_summary = proposal.fix_summary if proposal is not None else ""
     risk_notes = proposal.risk_notes if proposal is not None else ""
+    confidence = diagnosis.confidence if diagnosis is not None else 0.0
+    injection_detected = bool(state.get("injection_detected", False))
+    retry_count = int(state.get("retry_count", 0))
+    reviewer_id = decision.reviewer_id if decision is not None else ""
+    actual_cost = ledger.actual_cost_usd if ledger is not None else 0.0
+    paid_cost = ledger.estimated_paid_equiv_usd if ledger is not None else 0.0
+    in_tokens = ledger.total_input_tokens if ledger is not None else 0
+    out_tokens = ledger.total_output_tokens if ledger is not None else 0
+
+    return (
+        f"# ZenCI Remediation ({branch})\n\n"
+        f"- **Repo:** `{state.get('repo_full_name', '')}` @ `{state.get('commit_sha', '')}`\n"
+        f"- **Confidence:** {confidence:.2f}\n"
+        f"- **Injection detected:** {injection_detected}\n"
+        f"- **Retries:** {retry_count}\n"
+        f"- **Reviewer:** {reviewer_id}\n"
+        f"- **Cost (actual / paid-equiv):** ${actual_cost:.6f} / ${paid_cost:.6f}\n"
+        f"- **Tokens (in / out):** {in_tokens} / {out_tokens}\n\n"
+        f"## Summary\n{fix_summary}\n\n"
+        f"## Risk Notes\n{risk_notes or 'None'}\n"
+    )
+
+
+def _write_dry_run_pr(state: Mapping[str, Any], out_root: Path) -> Path:
+    thread_id = state["thread_id"]
+    branch = f"zenci/{thread_id[:8]}"
+    out_dir = out_root / thread_id[:8]
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    diagnosis: DiagnosisResult | None = state.get("diagnosis")
+    decision: HITLApprovalDecision | None = state.get("human_decision")
+    ledger: RunCostLedger | None = state.get("cost_ledger")
+
     confidence = diagnosis.confidence if diagnosis is not None else 0.0
     injection_detected = bool(state.get("injection_detected", False))
     retry_count = int(state.get("retry_count", 0))
@@ -353,19 +391,9 @@ def _write_dry_run_pr(state: Mapping[str, Any], out_root: Path) -> Path:
     (out_dir / "patch.diff").write_text(
         state.get("unified_diff") or "", encoding="utf-8", newline="\n"
     )
-    pr_body = (
-        f"# ZenCI Remediation ({branch})\n\n"
-        f"- **Repo:** `{state.get('repo_full_name', '')}` @ `{state.get('commit_sha', '')}`\n"
-        f"- **Confidence:** {confidence:.2f}\n"
-        f"- **Injection detected:** {injection_detected}\n"
-        f"- **Retries:** {retry_count}\n"
-        f"- **Reviewer:** {reviewer_id}\n"
-        f"- **Cost (actual / paid-equiv):** ${actual_cost:.6f} / ${paid_cost:.6f}\n"
-        f"- **Tokens (in / out):** {in_tokens} / {out_tokens}\n\n"
-        f"## Summary\n{fix_summary}\n\n"
-        f"## Risk Notes\n{risk_notes or 'None'}\n"
+    (out_dir / "pr_body.md").write_text(
+        _build_pr_body(state, branch), encoding="utf-8", newline="\n"
     )
-    (out_dir / "pr_body.md").write_text(pr_body, encoding="utf-8", newline="\n")
     metadata = {
         "thread_id": thread_id,
         "repo_full_name": state.get("repo_full_name", ""),
@@ -472,8 +500,17 @@ def build_workflow(
     max_retries: int = MAX_RETRIES,
     observability: Observability | None = None,
     split: str = "dev",
+    github_client: Any | None = None,
+    workspace_rebuilder: Callable[[Mapping[str, Any]], tuple[Path, Path]] | None = None,
 ) -> CompiledStateGraph[Any]:
     default_dry_run_dir = Path(dry_run_output_dir)
+
+    def _ensure_ws(state: Mapping[str, Any], *, apply_diff: bool = False) -> tuple[str, str]:
+        if workspace_rebuilder is None:
+            return ensure_workspace(state, apply_diff=apply_diff)
+        return ensure_workspace(
+            state, apply_diff=apply_diff, workspace_rebuilder=workspace_rebuilder
+        )
 
     def ingest_run(state: ZenCIState) -> dict[str, Any]:
         thread_id = state["thread_id"]
@@ -524,7 +561,7 @@ def build_workflow(
             "retrieve_context",
             input={"repo_full_name": ctx.repo_full_name, "commit_sha": ctx.commit_sha},
         ) as span:
-            ws_path, snap_path = ensure_workspace(state, apply_diff=False)
+            ws_path, snap_path = await asyncio.to_thread(_ensure_ws, state, apply_diff=False)
 
             if pool is not None and embedder is not None:
                 await index_repository(
@@ -728,7 +765,7 @@ def build_workflow(
     def apply_patch_node(state: ZenCIState) -> dict[str, Any]:
         retry_count = int(state.get("retry_count", 0))
         with _node_span("apply_patch", input={"retry_count": retry_count}) as span:
-            ws_path, snap_path = ensure_workspace(state, apply_diff=False)
+            ws_path, snap_path = _ensure_ws(state, apply_diff=False)
             proposal = state["patch_proposal"]
             assert proposal is not None
             try:
@@ -801,7 +838,7 @@ def build_workflow(
             "verify_sandbox",
             input={"retry_count": retry_count, "pytest_args": pytest_args},
         ) as span:
-            ws_path, snap_path = ensure_workspace(state, apply_diff=True)
+            ws_path, snap_path = await asyncio.to_thread(_ensure_ws, state, apply_diff=True)
             mcp_args = {
                 "workspace_path": ws_path,
                 "clean_snapshot_path": snap_path,
@@ -999,19 +1036,56 @@ def build_workflow(
                 return {"human_decision": decision}
         raise interrupted
 
-    def open_draft_pr(state: ZenCIState) -> dict[str, Any]:
+    async def open_draft_pr(state: ZenCIState) -> dict[str, Any]:
         with _node_span("open_draft_pr", input={"thread_id": state["thread_id"]}) as span:
-            ws_path, snap_path = ensure_workspace(state, apply_diff=True)
-            out_root = Path(state.get("dry_run_output_dir") or default_dry_run_dir)
-            out_dir = _write_dry_run_pr(state, out_root)
+            ws_path, snap_path = await asyncio.to_thread(_ensure_ws, state, apply_diff=True)
+            if github_client is None:
+                out_root = Path(state.get("dry_run_output_dir") or default_dry_run_dir)
+                out_dir = _write_dry_run_pr(state, out_root)
+                if span is not None:
+                    span.set_output({"draft_pr_url": str(out_dir)})
+                return {
+                    "workspace_path": ws_path,
+                    "clean_snapshot_path": snap_path,
+                    "draft_pr_url": str(out_dir),
+                    "terminal_status": "completed",
+                    "terminal_reason": "DRY_RUN_PR_WRITTEN",
+                }
+
+            branch = f"zenci/{state['thread_id'][:8]}"
+            repo = state["repo_full_name"]
+            base_branch = state.get("base_branch") or await github_client.get_default_branch(repo)
+            proposal: PatchProposal | None = state.get("patch_proposal")
+            summary_lines = proposal.fix_summary.strip().splitlines() if proposal else []
+            summary = summary_lines[0].strip() if summary_lines else ""
+            title = f"fix: {summary}" if summary else f"fix: ZenCI remediation ({branch})"
+            title = title[:120]
+            pr_result = await github_client.open_or_reuse_draft_pr(
+                repo,
+                Path(ws_path),
+                branch,
+                base_branch,
+                title,
+                _build_pr_body(state, branch),
+                state["allowlisted_paths"],
+                state.get("unified_diff") or "",
+            )
             if span is not None:
-                span.set_output({"draft_pr_url": str(out_dir)})
+                span.set_output(
+                    {
+                        "draft_pr_url": pr_result.pr_url,
+                        "draft_pr_number": pr_result.pr_number,
+                        "reused": pr_result.reused,
+                        "branch_reused": pr_result.branch_reused,
+                    }
+                )
             return {
                 "workspace_path": ws_path,
                 "clean_snapshot_path": snap_path,
-                "draft_pr_url": str(out_dir),
+                "draft_pr_url": pr_result.pr_url,
+                "draft_pr_number": pr_result.pr_number,
                 "terminal_status": "completed",
-                "terminal_reason": "DRY_RUN_PR_WRITTEN",
+                "terminal_reason": "APPROVED_PR_OPENED",
             }
 
     def _after_diagnose(state: ZenCIState) -> str:

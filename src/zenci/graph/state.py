@@ -56,6 +56,9 @@ class ZenCIState(TypedDict, total=False):
     cost_ledger: RunCostLedger
     human_decision: HITLApprovalDecision | None
     draft_pr_url: str | None
+    draft_pr_number: int | None
+    base_branch: str | None
+    workflow_run_id: int | None
     terminal_status: str | None
     terminal_reason: str | None
     injection_detected: bool

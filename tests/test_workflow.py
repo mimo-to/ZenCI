@@ -1719,3 +1719,196 @@ def test_workflow_observability_isolation_reject_abstain_and_mcp_error(
         assert "clean_snapshot_path" not in (mcp_span["input"] or {})
 
     asyncio.run(_run())
+
+
+def test_ensure_workspace_rebuilder_without_repo_source_dir_and_cleanup(tmp_path: Path) -> None:
+    import zenci.graph.workflow as wf
+
+    repo_dir, sha = _make_plain_repo(tmp_path / "source_repo")
+    rebuilt_dirs: list[Path] = []
+
+    def _rebuilder(state: dict[str, Any]) -> tuple[Path, Path]:
+        assert state["commit_sha"] == sha
+        outer = Path(os.path.join(str(tmp_path), f"zenci-rebuilt-{uuid.uuid4().hex[:8]}"))
+        ws = outer / "workspace"
+        outer.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(repo_dir, ws)
+        env = os.environ.copy()
+        env.update(
+            {
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_AUTHOR_DATE": _PINNED_DATE,
+                "GIT_COMMITTER_DATE": _PINNED_DATE,
+            }
+        )
+        subprocess.run(["git", "init", "-b", "main"], cwd=ws, env=env, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=ws, env=env, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=ZenCI",
+                "-c",
+                "user.email=zenci@local",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "baseline",
+            ],
+            cwd=ws,
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+        rebuilt_dirs.append(outer)
+        return outer, ws
+
+    state = {
+        "commit_sha": sha,
+        "workspace_path": str(tmp_path / "deleted-ws"),
+        "clean_snapshot_path": str(tmp_path / "deleted-snap"),
+        # Deliberately omit repo_source_dir to verify live-mode rebuilder runs first.
+        "unified_diff": (
+            "diff --git a/src/calc.py b/src/calc.py\n"
+            "--- a/src/calc.py\n"
+            "+++ b/src/calc.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def add(a: int, b: int) -> int:\n"
+            "-    return a - b\n"
+            "+    return a + b\n"
+        ),
+    }
+
+    with wf.track_rebuilt_workspaces():
+        ws_path, snap_path = wf.ensure_workspace(
+            state, apply_diff=True, workspace_rebuilder=_rebuilder
+        )
+        assert Path(ws_path).is_dir()
+        assert Path(snap_path).is_dir()
+        assert "return a + b" in (Path(ws_path) / "src" / "calc.py").read_text(encoding="utf-8")
+        assert (rebuilt_dirs[0].stat().st_mode & 0o777) == 0o700
+
+    assert not rebuilt_dirs[0].exists()
+
+    # Failure after rebuilder returns must clean up outer_tmp immediately.
+    bad_state = {**state, "unified_diff": "not a valid patch\n"}
+    with pytest.raises(RuntimeError):
+        wf.ensure_workspace(bad_state, apply_diff=True, workspace_rebuilder=_rebuilder)
+    assert not rebuilt_dirs[1].exists()
+
+
+def test_open_draft_pr_live_mode_and_dry_run_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zenci.graph.workflow as wf
+    from zenci.github_client import DraftPRResult
+
+    repo_dir, sha = _make_plain_repo(tmp_path / "repo")
+    dry_run_dir = tmp_path / "dry-run"
+
+    router, _ = _make_fake_router()
+    (mcp_factory, _fake_mcp_call), _ = _make_fake_mcp_factory()
+    monkeypatch.setattr(wf, "call_mcp_tool", _fake_mcp_call)
+
+    # 1. Dry-run default preserved when github_client=None.
+    async def _run_dry() -> dict[str, Any]:
+        graph = wf.build_workflow(
+            router=router,
+            checkpointer=InMemorySaver(serde=build_checkpointer_serde()),
+            mcp_session_factory=mcp_factory,
+            dry_run_output_dir=dry_run_dir,
+        )
+        init = _base_initial_state(repo_dir, sha, dry_run_dir)
+        paused = await wf.run_remediation(graph, init)
+        try:
+            assert paused.get("__interrupt__")
+            return await wf.resume_remediation(
+                graph,
+                HITLApprovalDecision(
+                    thread_id=init["thread_id"],
+                    decision="approve",
+                    reviewer_id="alice",
+                    decided_at=datetime.now(UTC),
+                ),
+            )
+        finally:
+            _cleanup_paths(paused.get("workspace_path"))
+
+    dry_done = asyncio.run(_run_dry())
+    assert dry_done["terminal_status"] == "completed"
+    assert dry_done["terminal_reason"] == "DRY_RUN_PR_WRITTEN"
+    assert dry_done.get("draft_pr_number") is None
+
+    # 2. Live mode calls github_client and returns APPROVED_PR_OPENED + draft_pr_number.
+    pr_calls: list[dict[str, Any]] = []
+
+    class _FakeGitHubClient:
+        async def get_default_branch(self, repo_full_name: str) -> str:
+            assert repo_full_name == "acme/demo"
+            return "main"
+
+        async def open_or_reuse_draft_pr(
+            self,
+            repo_full_name: str,
+            workspace_path: Path,
+            branch_name: str,
+            base_branch: str,
+            title: str,
+            body: str,
+            allowlisted_paths: list[str],
+            unified_diff: str,
+        ) -> DraftPRResult:
+            pr_calls.append(
+                {
+                    "repo_full_name": repo_full_name,
+                    "workspace_path": workspace_path,
+                    "branch_name": branch_name,
+                    "base_branch": base_branch,
+                    "title": title,
+                    "body": body,
+                    "allowlisted_paths": allowlisted_paths,
+                    "unified_diff": unified_diff,
+                }
+            )
+            return DraftPRResult(
+                branch_name=branch_name,
+                pr_url="https://github.com/acme/widget/pull/42",
+                pr_number=42,
+                reused=False,
+                branch_reused=False,
+            )
+
+    async def _run_live() -> dict[str, Any]:
+        graph = wf.build_workflow(
+            router=router,
+            checkpointer=InMemorySaver(serde=build_checkpointer_serde()),
+            mcp_session_factory=mcp_factory,
+            dry_run_output_dir=dry_run_dir,
+            github_client=_FakeGitHubClient(),
+        )
+        init = _base_initial_state(repo_dir, sha, dry_run_dir)
+        paused = await wf.run_remediation(graph, init)
+        try:
+            assert paused.get("__interrupt__")
+            return await wf.resume_remediation(
+                graph,
+                HITLApprovalDecision(
+                    thread_id=init["thread_id"],
+                    decision="approve",
+                    reviewer_id="alice",
+                    decided_at=datetime.now(UTC),
+                ),
+            )
+        finally:
+            _cleanup_paths(paused.get("workspace_path"))
+
+    live_done = asyncio.run(_run_live())
+    assert live_done["terminal_status"] == "completed"
+    assert live_done["terminal_reason"] == "APPROVED_PR_OPENED"
+    assert live_done["draft_pr_url"] == "https://github.com/acme/widget/pull/42"
+    assert live_done["draft_pr_number"] == 42
+    assert len(pr_calls) == 1
+    assert pr_calls[0]["base_branch"] == "main"
+    assert pr_calls[0]["branch_name"].startswith("zenci/")
