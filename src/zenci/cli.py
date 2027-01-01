@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import re
 import sys
@@ -526,6 +527,18 @@ def _build_parser() -> argparse.ArgumentParser:
         )
         hitl.add_argument("--comment", default=None, help="Optional reviewer comment.")
 
+    serve = subparsers.add_parser(
+        "serve",
+        help="Run the FastAPI webhook service and single-worker PostgreSQL queue.",
+    )
+    serve.add_argument("--host", default=None, help="Bind host (default: ZENCI_API_HOST).")
+    serve.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Bind port (default: ZENCI_API_PORT).",
+    )
+
     return parser
 
 
@@ -550,7 +563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_human_summary(report)
         return 0 if report["ok"] else 1
 
-    if args.command in ("run", "approve", "reject"):
+    if args.command in ("run", "approve", "reject", "serve"):
         from zenci.graph.state import ensure_runtime_env
 
         try:
@@ -562,6 +575,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings: Settings | None = None
         try:
             settings = load_settings()
+            if args.command == "serve":
+                import uvicorn
+
+                from zenci.api.app import create_app
+                from zenci.config import validate_serve_config
+
+                validate_serve_config(settings)
+                host = args.host if args.host is not None else settings.zenci_api_host
+                port = args.port if args.port is not None else settings.zenci_api_port
+                app = create_app(settings)
+                config = uvicorn.Config(
+                    app,
+                    host=host,
+                    port=port,
+                    timeout_graceful_shutdown=max(1, math.ceil(settings.zenci_shutdown_timeout_s)),
+                )
+                uvicorn.Server(config).run()
+                return 0
             if args.command == "run":
                 thread_id = args.thread_id or str(uuid.uuid4())
                 rc, payload = asyncio.run(_run_task_cli(settings, args.task, thread_id))

@@ -20,5 +20,54 @@ services:
       retries: 10
       start_period: 10s
 
+  api:
+    profiles: ["api"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    env_file:
+      - .env
+    environment:
+      # Override host loopback DATABASE_URL for Compose networking (postgres:5432).
+      DATABASE_URL: postgresql://${POSTGRES_USER:-zenci}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-zenci}
+      LANGGRAPH_STRICT_MSGPACK: "true"
+      LANGGRAPH_DEFAULT_RECURSION_LIMIT: "25"
+      # Writable path under read_only: true for default dry-run artifacts.
+      DRY_RUN_OUTPUT_DIR: /var/lib/zenci/tmp/dry-run
+      # Must match the host bind-mount path verbatim for sibling sandbox volume mounts.
+      # Pre-create on host owned by 10001:10001 (mode 0700) before starting this profile.
+      TMPDIR: /var/lib/zenci/tmp
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - /var/lib/zenci/tmp:/var/lib/zenci/tmp
+    # Note: /var/run/docker.sock and the docker CLI are omitted by default, so /health
+    # returns 503 (sandbox_image_ok=false) unless running with a socket-enabled override.
+    # For production/VM deployments, prefer postgres in Compose + zenci serve on host systemd.
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 volumes:
   zenci_pgdata:

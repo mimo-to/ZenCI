@@ -467,11 +467,64 @@ def test_cli_run_approve_reject_require_runtime_env(
         lambda: (_ for _ in ()).throw(AssertionError("must fail before load_settings()")),
     )
     tid = str(uuid.uuid4())
-    for argv in (["run", "--task", "t1"], ["approve", tid], ["reject", tid]):
+    for argv in (["run", "--task", "t1"], ["approve", tid], ["reject", tid], ["serve"]):
         rc = cli.main(argv)
         assert rc == 1
         err = capsys.readouterr().err
         assert "LANGGRAPH_STRICT_MSGPACK" in err
+
+
+def test_cli_serve_invokes_uvicorn_with_graceful_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+
+    import zenci.api.app as api_app_mod
+    import zenci.config as config_mod
+
+    monkeypatch.setenv("LANGGRAPH_STRICT_MSGPACK", "true")
+    monkeypatch.setenv("LANGGRAPH_DEFAULT_RECURSION_LIMIT", "25")
+
+    settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        database_url="postgresql://zenci:pw@127.0.0.1:5432/zenci",
+        zenci_api_key="k" * 20,
+        github_webhook_secret="s" * 20,
+        zenci_allowed_repos="acme/demo",
+        zenci_pr_mode="dry-run",
+        zenci_shutdown_timeout_s=12.4,
+        embedding_api_key="sk-emb-12345678",
+        embedding_model="emb-m",
+        triage_primary_base_url="https://llm.example.com/v1",
+        triage_primary_api_key="sk-triage-1234",
+        triage_primary_model="triage-m",
+        patch_primary_base_url="https://llm.example.com/v1",
+        patch_primary_api_key="sk-patch-5678",
+        patch_primary_model="patch-m",
+    )
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    validated: list[bool] = []
+    monkeypatch.setattr(config_mod, "validate_serve_config", lambda _s: validated.append(True))
+    sentinel_app = object()
+    monkeypatch.setattr(api_app_mod, "create_app", lambda _s: sentinel_app)
+    captured: dict[str, Any] = {}
+
+    class _FakeServer:
+        def __init__(self, config: Any) -> None:
+            captured["config"] = config
+
+        def run(self) -> None:
+            captured["ran"] = True
+
+    monkeypatch.setattr(uvicorn, "Server", _FakeServer)
+    rc = cli.main(["serve", "--host", "0.0.0.0", "--port", "9001"])
+    assert rc == 0
+    assert validated == [True]
+    assert captured["ran"] is True
+    assert captured["config"].app is sentinel_app
+    assert captured["config"].host == "0.0.0.0"
+    assert captured["config"].port == 9001
+    assert captured["config"].timeout_graceful_shutdown == 13
 
 
 def test_cli_run_pauses_hitl_then_approve_and_reject(
