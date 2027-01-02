@@ -7,7 +7,7 @@ Autonomous CI failure triage, hybrid code retrieval, scoped MCP tooling, and san
 - **Milestone 1 (Deterministic Foundation):** Complete — hardened non-root Docker sandbox (`zenci-sandbox:py313`), allowlist/deny-list atomic patcher, `--mode oracle` evaluator, and 12 Dev tasks.
 - **Milestone 2 (Sanitizer & Hybrid Code Retrieval):** Complete — deterministic CI log sanitizer with untrusted-delimiter escaping, AST Python chunker, PostgreSQL 17 `code_chunks` hybrid RRF retrieval (`vector(1536)` HNSW + `simple` `tsvector` GIN + separate `symbol_name`/`file_path` `pg_trgm` GIN indexes), `zenci smoke-test`, and Dev retrieval ablation.
 - **Milestone 3 (LLM Router, Scoped MCP & 8-Node LangGraph Core):** Complete — `ModelRouter` over official `openai` async SDK (no `litellm`), 4-tool stdio MCP server, 8-node LangGraph workflow with strict msgpack Postgres checkpointing and HITL `interrupt()`, and 8-task Holdout corpus locked under `benchmarks/holdout.sha256`.
-- **Milestone 4 (Observability, Promptfoo CI, Eval Governance & Docs):** Automated `S1`–`S5` deliverables complete — Langfuse SDK v5 OTel tracing with parent-side MCP child spans, `LANGFUSE_*` subprocess denial, sequential Promptfoo PR workflow, Dev `triage-bench` baseline, locked one-shot 3-run Holdout `official-eval` (security/retrieval/cost/latency gates passed; accuracy gates failed — see honest scorecard below), sanitized `docs/traces/`, and [docs/DESIGN_AND_SECURITY.md](docs/DESIGN_AND_SECURITY.md). Manual cloud/Colab GPU vLLM `triage-bench` remains pending.
+- **Milestone 4 (Observability, Promptfoo CI, Eval Governance & Docs):** Automated `S1`–`S5` deliverables complete — Langfuse SDK v5 OTel tracing with parent-side MCP child spans, `LANGFUSE_*` subprocess denial, sequential Promptfoo PR workflow, Dev `triage-bench` baseline + Colab T4 vLLM run (`Qwen/Qwen2.5-3B-Instruct`), locked one-shot 3-run Holdout `official-eval` (security/retrieval/cost/latency gates passed; accuracy gates failed — see honest scorecard below), sanitized `docs/traces/`, and [docs/DESIGN_AND_SECURITY.md](docs/DESIGN_AND_SECURITY.md).
 - **Milestone 5 (FastAPI Webhook Service, Postgres Queue & Idempotent Live PR):** Complete (`S1`–`S5`) — authenticated FastAPI service (`zenci serve`), single-worker PostgreSQL 17 queue (`FOR UPDATE SKIP LOCKED`, startup crash recovery, `SIGTERM` drain), idempotent GitHub REST & ephemeral Git client (`GIT_CONFIG_COUNT` origin-scoped auth, `draft=true` PR reuse), hardened `docker/Dockerfile.api` + `docker-compose.yml` `api` profile, and live HTTPS private-repo E2E replay gate verified on [mimo-to/zenci-e2e-sandbox](https://github.com/mimo-to/zenci-e2e-sandbox) (now public read-only showcase).
 
 ## Documentation
@@ -138,14 +138,16 @@ Measured on PostgreSQL 17 (`pgvector 1.0.0`, `127.0.0.1:5432`) with `gemini-embe
 
 ## Milestone 4 Dev Triage Benchmark (`--mode triage-bench`)
 
-Measured across all **12 Dev tasks** (`11` fixable + `1` abstention) via Tier 1 `diagnose` with streaming TTFT probes (`--measure-ttft`). Hosted artifact: `.zenci/evals/20261230T200219Z-triage-hosted.json` (gitignored).
+Measured across all **12 Dev tasks** (`11` fixable + `1` abstention) via Tier 1 `diagnose` with streaming TTFT probes (`--measure-ttft`). Artifacts (gitignored): `.zenci/evals/20261230T200219Z-triage-hosted.json`, `.zenci/evals/20270102T061529Z-triage-vllm.json`.
 
 | Label | Model | Schema Valid | Fixable Diagnosed | Retrieval File Hit | Abstention (`tp/fp/fn`) | Injection Flagged | `p50` / `p95` Latency (ms) | `p50` / `p95` TTFT (ms) | `429` Wait (ms) | Fallbacks | Paid-Equiv USD |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `hosted` | `gemini-3.5-flash-lite` | 12/12 | 11/11 | 3/3 | 1/0/0 | 2/2 | 2,800.0 / 14,416.0 | 3,117.9 / 6,789.6 | 2,130 | 1 | $0.000000* |
-| `vllm` | *Pending (manual Colab/cloud GPU run)* | — | — | — | — | — | — | — | — | — | — |
+| `vllm` | `Qwen/Qwen2.5-3B-Instruct` (Colab T4) | 8/12 | 7/11 | 1/3 | 0/0/1 | 0/2 | 10,818.0 / 31,966.0 | 1,122.6 / 1,527.7† | 0 | 0 | $0.000000† |
 
 *\*The hosted baseline ran before the 8 non-zero paid-equivalent pricing keys were appended to `.env` in `S5`.*
+
+*†Served via `vllm 0.36.0` on a Colab `Tesla T4` (`15360MiB`, `--dtype half --max-model-len 4096 --gpu-memory-utilization 0.85 --enforce-eager`) behind a temporary HTTPS tunnel, with inline overrides blanking `TRIAGE_FALLBACK_*` (zero hosted fallback) and setting `TRIAGE_PRIMARY_ESTIMATED_PAID_*=0` (self-hosted GPU is not billed per token). TTFT reflects the 8 schema-valid tasks; the 4 tasks failing schema repair (`logic_cron_next`, `logic_semver_sort`, `retrieval_config_precedence`, `retrieval_graph_cycle`) raised before the TTFT probe.*
 
 ## Milestone 4 Locked One-Shot Holdout Evaluation (`--mode official-eval`)
 
